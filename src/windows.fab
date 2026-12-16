@@ -1,0 +1,68 @@
++++ toml
+locale = "en"
+
++++ faber
+# macOS Accessibility trust, screen geometry, and window management
+# (`apple:macos/accessibility/*`, `apple:macos/windows/*`),
+# implemented by `FaberAppleHost` / `FaberAppleWindows`.
+
+answer 'apple:macos/accessibility/is_trusted' () external → bool
+answer 'apple:macos/accessibility/request_trust' () external → bool
+answer 'apple:macos/windows/screens' () external → string
+answer 'apple:macos/windows/focused' () external → string
+answer 'apple:macos/windows/list' () external → string
+answer 'apple:macos/windows/set_frame' (list<string> args) external → bool
+answer 'apple:macos/windows/set_focused_frame' (list<string> args) external → bool
+answer 'apple:macos/windows/focus' (list<string> args) external → bool
+
+@ public
+fn is_accessibility_trusted() → bool {
+    return call 'apple:macos/accessibility/is_trusted' ⊥ false
+}
+
+@ public
+fn request_accessibility_trust() → bool {
+    return call 'apple:macos/accessibility/request_trust' ⊥ false
+}
+
+@ public
+fn screens_json() → string {
+    return call 'apple:macos/windows/screens' ⊥ "[]"
+}
+
+@ public
+fn focused_json() → string {
+    return call 'apple:macos/windows/focused' ⊥ ""
+}
+
+@ public
+fn list_json() → string {
+    return call 'apple:macos/windows/list' ⊥ "[]"
+}
+
+@ public
+fn set_frame(int pid, int window_index, f64 x, f64 y, f64 width, f64 height) → bool {
+    return call 'apple:macos/windows/set_frame' ([
+        "§"(pid),
+        "§"(window_index),
+        "§"(x),
+        "§"(y),
+        "§"(width),
+        "§"(height)
+    ]) ⊥ false
+}
+
+@ public
+fn set_focused_frame(f64 x, f64 y, f64 width, f64 height) → bool {
+    return call 'apple:macos/windows/set_focused_frame' ([
+        "§"(x),
+        "§"(y),
+        "§"(width),
+        "§"(height)
+    ]) ⊥ false
+}
+
+@ public
+fn focus(int pid, int window_index) → bool {
+    return call 'apple:macos/windows/focus' (["§"(pid), "§"(window_index)]) ⊥ false
+}

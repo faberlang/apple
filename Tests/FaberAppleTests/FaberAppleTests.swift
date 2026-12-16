@@ -94,4 +94,153 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertFalse(FaberAppleURL.open("not a valid url without scheme"))
         XCTAssertFalse(FaberAppleURL.open(""))
     }
+
+    func testTimerFiresBidirectionalCallbackRoute() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let fired = expectation(description: "timer invokes Faber answer route")
+        final class PayloadBox: @unchecked Sendable {
+            var value: String = ""
+        }
+        let box = PayloadBox()
+
+        FaberSermo.registerRoute("@test/app:timer_tick") { opener in
+            box.value = (opener as? String) ?? ""
+            fired.fulfill()
+            return nil
+        }
+
+        try FaberSermo.open(
+            "@faberlang/apple:app/start_timer",
+            opener: ["heartbeat", "20", "false", "@test/app:timer_tick"]
+        ).readVoid()
+
+        wait(for: [fired], timeout: 2.0)
+        FaberAppleApp.stopAllTimers()
+        XCTAssertEqual(box.value, "heartbeat")
+    }
+
+    func testLaunchAtLoginStatusRoute() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+        let status = try FaberSermo.open("@faberlang/apple:app/launch_at_login_status").readText()
+        let valid: Set<String> = ["enabled", "not_registered", "requires_approval", "not_found", "unsupported", "unknown"]
+        XCTAssertTrue(valid.contains(status), "unexpected status: \(status)")
+    }
+
+    func testNotifyUnbundledSafeFallbackAndAuthCallback() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let allowed = try FaberSermo.open("@faberlang/apple:notify/is_allowed").readBool()
+        XCTAssertFalse(allowed)
+
+        final class AuthBox: @unchecked Sendable {
+            var result: String = ""
+        }
+        let box = AuthBox()
+        FaberSermo.registerRoute("@test/app:notify_auth") { opener in
+            box.result = (opener as? String) ?? ""
+            return nil
+        }
+        try FaberSermo.open("@faberlang/apple:notify/request_auth", opener: "@test/app:notify_auth").readVoid()
+        XCTAssertEqual(box.result, "false")
+    }
+
+    func testMenubarJSONParser() {
+        let json = """
+        [
+          {"kind":"header","title":"Tiling"},
+          {"kind":"item","id":"left","title":"Left Half","key":"cmd+ctrl+left","checked":true},
+          {"kind":"separator"},
+          {"kind":"submenu","title":"More","children":[{"kind":"item","id":"prefs","title":"Settings"}]}
+        ]
+        """
+        let items = FaberAppleMenubar.parseMenuItems(json)
+        XCTAssertEqual(items?.count, 4)
+        XCTAssertEqual(items?[0].kind, "header")
+        XCTAssertEqual(items?[1].id, "left")
+        XCTAssertEqual(items?[1].checked, true)
+        XCTAssertEqual(items?[2].kind, "separator")
+        XCTAssertEqual(items?[3].children.count, 1)
+        XCTAssertEqual(items?[3].children[0].id, "prefs")
+        XCTAssertNil(FaberAppleMenubar.parseMenuItems("not json"))
+    }
+
+    func testHotkeyShortcutParserAndSermoRoutes() throws {
+        let left = FaberAppleHotkey.parseShortcut("cmd+ctrl+left")
+        XCTAssertEqual(
+            left,
+            FaberAppleShortcut(
+                keyCode: 123,
+                carbonModifiers: FaberAppleHotkey.cmdMask | FaberAppleHotkey.controlMask
+            )
+        )
+
+        let num = FaberAppleHotkey.parseShortcut("Option + Shift + 1")
+        XCTAssertEqual(
+            num,
+            FaberAppleShortcut(
+                keyCode: 18,
+                carbonModifiers: FaberAppleHotkey.optionMask | FaberAppleHotkey.shiftMask
+            )
+        )
+
+        let raw = FaberAppleHotkey.parseShortcut("cmd+key:36")
+        XCTAssertEqual(
+            raw,
+            FaberAppleShortcut(keyCode: 36, carbonModifiers: FaberAppleHotkey.cmdMask)
+        )
+
+        XCTAssertNil(FaberAppleHotkey.parseShortcut(""))
+        XCTAssertNil(FaberAppleHotkey.parseShortcut("cmd+shift"))
+        XCTAssertNil(FaberAppleHotkey.parseShortcut("cmd+unknownkey"))
+        XCTAssertNil(FaberAppleHotkey.parseShortcut("a+b"))
+
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+        let listed = try FaberSermo.open("@faberlang/apple:macos/hotkey/list").readText()
+        XCTAssertEqual(listed, "[]")
+        _ = try FaberSermo.open("@faberlang/apple:macos/hotkey/modifier_flags").readInt()
+    }
+
+    func testWindowsCoordinateConversionAndScreensRoute() throws {
+        // Primary 1440x900 display with 25px menu bar and 50px dock at bottom:
+        // AppKit visibleFrame = (0, 50, 1440, 825) -> top-left AX = (0, 25, 1440, 825)
+        let visible = FaberAppleWindows.cocoaRectToTopLeft(
+            x: 0,
+            y: 50,
+            width: 1440,
+            height: 825,
+            primaryHeight: 900
+        )
+        XCTAssertEqual(visible, FaberAppleRect(x: 0, y: 25, width: 1440, height: 825))
+
+        // Secondary 1920x1080 display positioned directly above primary:
+        // AppKit frame = (0, 900, 1920, 1080) -> top-left AX = (0, -1080, 1920, 1080)
+        let above = FaberAppleWindows.cocoaRectToTopLeft(
+            x: 0,
+            y: 900,
+            width: 1920,
+            height: 1080,
+            primaryHeight: 900
+        )
+        XCTAssertEqual(above, FaberAppleRect(x: 0, y: -1080, width: 1920, height: 1080))
+
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+        let screensJSON = try FaberSermo.open("@faberlang/apple:macos/windows/screens").readText()
+        let decoded = try JSONDecoder().decode([FaberAppleScreenInfo].self, from: Data(screensJSON.utf8))
+        XCTAssertNotNil(decoded)
+        _ = try FaberSermo.open("@faberlang/apple:macos/accessibility/is_trusted").readBool()
+    }
+
+    func testWindowUnknownIdQueriesReturnFalse() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/window/is_visible", opener: "missing").readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/window/hide", opener: "missing").readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/window/close", opener: "missing").readBool())
+    }
 }

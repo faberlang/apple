@@ -1,0 +1,56 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple application lifecycle, timers, and Launch at Login (`apple:app/*`),
+# implemented by `FaberAppleHost` / `FaberAppleApp`.
+
+answer 'apple:app/run' (list<string> args) external → void
+answer 'apple:app/set_policy' (string policy) external → void
+answer 'apple:app/activate' () external → void
+answer 'apple:app/quit' () external → void
+answer 'apple:app/start_timer' (list<string> args) external → void
+answer 'apple:app/stop_timer' (string name) external → void
+answer 'apple:app/launch_at_login_status' () external → string
+answer 'apple:app/set_launch_at_login' (bool enabled) external → bool
+
+@ public
+fn run(string policy, string launch_route, string terminate_route) → void {
+    call 'apple:app/run' ([policy, launch_route, terminate_route]) ⊥ pass
+}
+
+@ public
+fn set_policy(string policy) → void {
+    call 'apple:app/set_policy' (policy) ⊥ pass
+}
+
+@ public
+fn activate() → void {
+    call 'apple:app/activate' ⊥ pass
+}
+
+@ public
+fn quit() → void {
+    call 'apple:app/quit' ⊥ pass
+}
+
+@ public
+fn start_timer(string name, int interval_ms, bool repeats, string callback_route) → void {
+    let string rep ← when repeats then "true" else "false"
+    call 'apple:app/start_timer' ([name, "§"(interval_ms), rep, callback_route]) ⊥ pass
+}
+
+@ public
+fn stop_timer(string name) → void {
+    call 'apple:app/stop_timer' (name) ⊥ pass
+}
+
+@ public
+fn launch_at_login_status() → string {
+    return call 'apple:app/launch_at_login_status' ⊥ "unsupported"
+}
+
+@ public
+fn set_launch_at_login(bool enabled) → bool {
+    return call 'apple:app/set_launch_at_login' (enabled) ⊥ false
+}

@@ -1,0 +1,30 @@
++++ toml
+locale = "en"
+
++++ faber
+# Cross-Apple user notifications (`apple:notify/*`), implemented by `FaberAppleHost` / `FaberAppleNotify`.
+
+answer 'apple:notify/request_auth' (string callback_route) external → void
+answer 'apple:notify/is_allowed' () external → bool
+answer 'apple:notify/post' (list<string> args) external → bool
+answer 'apple:notify/remove' (string id) external → void
+
+@ public
+fn request_auth(string callback_route) → void {
+    call 'apple:notify/request_auth' (callback_route) ⊥ pass
+}
+
+@ public
+fn is_allowed() → bool {
+    return call 'apple:notify/is_allowed' ⊥ false
+}
+
+@ public
+fn post(string id, string title, string body, string payload, string action_route) → bool {
+    return call 'apple:notify/post' ([id, title, body, payload, action_route]) ⊥ false
+}
+
+@ public
+fn remove(string id) → void {
+    call 'apple:notify/remove' (id) ⊥ pass
+}

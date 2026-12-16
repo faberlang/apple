@@ -1,0 +1,36 @@
++++ toml
+locale = "en"
+
++++ faber
+# macOS global hotkeys (`apple:macos/hotkey/*`), implemented by `FaberAppleHost` / `FaberAppleHotkey`.
+
+answer 'apple:macos/hotkey/register' (list<string> args) external → bool
+answer 'apple:macos/hotkey/unregister' (string id) external → bool
+answer 'apple:macos/hotkey/unregister_all' () external → void
+answer 'apple:macos/hotkey/list' () external → string
+answer 'apple:macos/hotkey/modifier_flags' () external → int
+
+@ public
+fn register(string id, string shortcut, string callback_route) → bool {
+    return call 'apple:macos/hotkey/register' ([id, shortcut, callback_route]) ⊥ false
+}
+
+@ public
+fn unregister(string id) → bool {
+    return call 'apple:macos/hotkey/unregister' (id) ⊥ false
+}
+
+@ public
+fn unregister_all() → void {
+    call 'apple:macos/hotkey/unregister_all' ⊥ pass
+}
+
+@ public
+fn list_json() → string {
+    return call 'apple:macos/hotkey/list' ⊥ "[]"
+}
+
+@ public
+fn modifier_flags() → int {
+    return call 'apple:macos/hotkey/modifier_flags' ⊥ 0
+}

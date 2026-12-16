@@ -151,6 +151,300 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleURL.open(url)
     }
 
+    // MARK: - apple:app/*
+
+    open func apple_app_run(_ args: [String]) throws {
+        let policy = args.count > 0 && !args[0].isEmpty ? args[0] : "accessory"
+        let launchRoute = args.count > 1 ? args[1] : ""
+        let terminateRoute = args.count > 2 ? args[2] : ""
+        FaberAppleApp.run(
+            policy: policy,
+            launchRoute: launchRoute,
+            terminateRoute: terminateRoute
+        )
+    }
+
+    open func apple_app_set_policy(_ policy: String) throws {
+        FaberAppleApp.setPolicy(policy)
+    }
+
+    open func apple_app_activate() throws {
+        FaberAppleApp.activate()
+    }
+
+    open func apple_app_quit() throws {
+        FaberAppleApp.quit()
+    }
+
+    open func apple_app_start_timer(_ args: [String]) throws {
+        guard args.count >= 4, let intervalMs = Int(args[1]) else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:app/start_timer expects [name, intervalMs, repeats, callbackRoute]"
+            )
+        }
+        let lowered = args[2].lowercased()
+        let repeats = lowered == "true" || lowered == "1" || lowered == "yes"
+        FaberAppleApp.startTimer(
+            name: args[0],
+            intervalMs: intervalMs,
+            repeats: repeats,
+            callbackRoute: args[3]
+        )
+    }
+
+    open func apple_app_stop_timer(_ name: String) throws {
+        FaberAppleApp.stopTimer(name: name)
+    }
+
+    open func apple_app_launch_at_login_status() throws -> String {
+        FaberAppleApp.launchAtLoginStatus()
+    }
+
+    open func apple_app_set_launch_at_login(_ enabled: Bool) throws -> Bool {
+        FaberAppleApp.setLaunchAtLogin(enabled)
+    }
+
+    // MARK: - apple:notify/*
+
+    open func apple_notify_request_auth(_ callbackRoute: String) throws {
+        FaberAppleNotify.requestAuthorization(callbackRoute: callbackRoute)
+    }
+
+    open func apple_notify_is_allowed() throws -> Bool {
+        FaberAppleNotify.isAllowed()
+    }
+
+    open func apple_notify_post(_ args: [String]) throws -> Bool {
+        guard args.count >= 3 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:notify/post expects [id, title, body, payload?, actionRoute?]"
+            )
+        }
+        let payload = args.count > 3 ? args[3] : ""
+        let actionRoute = args.count > 4 ? args[4] : ""
+        return FaberAppleNotify.post(
+            id: args[0],
+            title: args[1],
+            body: args[2],
+            payload: payload,
+            actionRoute: actionRoute
+        )
+    }
+
+    open func apple_notify_remove(_ id: String) throws {
+        FaberAppleNotify.remove(id: id)
+    }
+
+    // MARK: - apple:macos/menubar/*
+
+    open func apple_macos_menubar_set_button(_ args: [String]) throws {
+        let symbol = args.count > 0 ? args[0] : ""
+        let title = args.count > 1 ? args[1] : ""
+        let tooltip = args.count > 2 ? args[2] : ""
+        FaberAppleMenubar.setButton(symbol: symbol, title: title, tooltip: tooltip)
+    }
+
+    open func apple_macos_menubar_set_menu(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/menubar/set_menu expects [itemsJson, actionRoute, openRoute?]"
+            )
+        }
+        let openRoute = args.count > 2 ? args[2] : ""
+        return FaberAppleMenubar.setMenu(
+            itemsJSON: args[0],
+            actionRoute: args[1],
+            openRoute: openRoute
+        )
+    }
+
+    open func apple_macos_menubar_remove() throws {
+        FaberAppleMenubar.remove()
+    }
+
+    // MARK: - apple:macos/window/*
+
+    open func apple_macos_window_open(_ args: [String]) throws -> Bool {
+        guard args.count >= 7,
+              let width = Double(args[2]),
+              let height = Double(args[3])
+        else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/window/open expects [id, title, width, height, style, mode, content, closeRoute?, actionRoute?]"
+            )
+        }
+        let closeRoute = args.count > 7 ? args[7] : ""
+        let actionRoute = args.count > 8 ? args[8] : ""
+        return FaberAppleWindow.open(
+            id: args[0],
+            title: args[1],
+            width: width,
+            height: height,
+            style: args[4],
+            mode: args[5],
+            content: args[6],
+            closeRoute: closeRoute,
+            actionRoute: actionRoute
+        )
+    }
+
+    open func apple_macos_window_set_content(_ args: [String]) throws -> Bool {
+        guard args.count >= 3 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/window/set_content expects [id, mode, content]"
+            )
+        }
+        return FaberAppleWindow.setContent(id: args[0], mode: args[1], content: args[2])
+    }
+
+    open func apple_macos_window_set_title(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/window/set_title expects [id, title]"
+            )
+        }
+        return FaberAppleWindow.setTitle(id: args[0], title: args[1])
+    }
+
+    open func apple_macos_window_set_frame(_ args: [String]) throws -> Bool {
+        guard args.count >= 5,
+              let x = Double(args[1]),
+              let y = Double(args[2]),
+              let width = Double(args[3]),
+              let height = Double(args[4])
+        else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/window/set_frame expects [id, x, y, width, height]"
+            )
+        }
+        return FaberAppleWindow.setFrame(id: args[0], x: x, y: y, width: width, height: height)
+    }
+
+    open func apple_macos_window_show(_ id: String) throws -> Bool {
+        FaberAppleWindow.show(id: id)
+    }
+
+    open func apple_macos_window_hide(_ id: String) throws -> Bool {
+        FaberAppleWindow.hide(id: id)
+    }
+
+    open func apple_macos_window_close(_ id: String) throws -> Bool {
+        FaberAppleWindow.close(id: id)
+    }
+
+    open func apple_macos_window_is_visible(_ id: String) throws -> Bool {
+        FaberAppleWindow.isVisible(id: id)
+    }
+
+    // MARK: - apple:macos/hotkey/*
+
+    open func apple_macos_hotkey_register(_ args: [String]) throws -> Bool {
+        guard args.count >= 3 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/hotkey/register expects [id, shortcut, callbackRoute]"
+            )
+        }
+        return FaberAppleHotkey.register(id: args[0], shortcut: args[1], callbackRoute: args[2])
+    }
+
+    open func apple_macos_hotkey_unregister(_ id: String) throws -> Bool {
+        FaberAppleHotkey.unregister(id: id)
+    }
+
+    open func apple_macos_hotkey_unregister_all() throws {
+        FaberAppleHotkey.unregisterAll()
+    }
+
+    open func apple_macos_hotkey_list() throws -> String {
+        FaberAppleHotkey.listJSON()
+    }
+
+    open func apple_macos_hotkey_modifier_flags() throws -> Int {
+        FaberAppleHotkey.modifierFlags()
+    }
+
+    // MARK: - apple:macos/accessibility/* & apple:macos/windows/*
+
+    open func apple_macos_accessibility_is_trusted() throws -> Bool {
+        FaberAppleWindows.isAccessibilityTrusted()
+    }
+
+    open func apple_macos_accessibility_request_trust() throws -> Bool {
+        FaberAppleWindows.requestAccessibilityTrust()
+    }
+
+    open func apple_macos_windows_screens() throws -> String {
+        FaberAppleWindows.screensJSON()
+    }
+
+    open func apple_macos_windows_focused() throws -> String {
+        FaberAppleWindows.focusedWindowJSON()
+    }
+
+    open func apple_macos_windows_list() throws -> String {
+        FaberAppleWindows.listWindowsJSON()
+    }
+
+    open func apple_macos_windows_set_frame(_ args: [String]) throws -> Bool {
+        guard args.count >= 6,
+              let pid = Int(args[0]),
+              let windowIndex = Int(args[1]),
+              let x = Double(args[2]),
+              let y = Double(args[3]),
+              let width = Double(args[4]),
+              let height = Double(args[5])
+        else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/windows/set_frame expects [pid, windowIndex, x, y, width, height]"
+            )
+        }
+        return FaberAppleWindows.setWindowFrame(
+            pid: pid,
+            windowIndex: windowIndex,
+            x: x,
+            y: y,
+            width: width,
+            height: height
+        )
+    }
+
+    open func apple_macos_windows_set_focused_frame(_ args: [String]) throws -> Bool {
+        guard args.count >= 4,
+              let x = Double(args[0]),
+              let y = Double(args[1]),
+              let width = Double(args[2]),
+              let height = Double(args[3])
+        else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/windows/set_focused_frame expects [x, y, width, height]"
+            )
+        }
+        return FaberAppleWindows.setFocusedWindowFrame(x: x, y: y, width: width, height: height)
+    }
+
+    open func apple_macos_windows_focus(_ args: [String]) throws -> Bool {
+        guard args.count >= 2,
+              let pid = Int(args[0]),
+              let windowIndex = Int(args[1])
+        else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/windows/focus expects [pid, windowIndex]"
+            )
+        }
+        return FaberAppleWindows.focusWindow(pid: pid, windowIndex: windowIndex)
+    }
+
     // MARK: - Dynamic FaberSermo Dispatch
 
     /// Install this host directly onto `FaberSermo` for dynamic route dispatch.
@@ -231,6 +525,112 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:url/open":
             let raw: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_url_open(raw)
+        case "apple:app/run":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            try apple_app_run(args)
+            return nil
+        case "apple:app/set_policy":
+            let policy: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            try apple_app_set_policy(policy)
+            return nil
+        case "apple:app/activate":
+            try apple_app_activate()
+            return nil
+        case "apple:app/quit":
+            try apple_app_quit()
+            return nil
+        case "apple:app/start_timer":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            try apple_app_start_timer(args)
+            return nil
+        case "apple:app/stop_timer":
+            let name: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            try apple_app_stop_timer(name)
+            return nil
+        case "apple:app/launch_at_login_status":
+            return try apple_app_launch_at_login_status()
+        case "apple:app/set_launch_at_login":
+            let enabled: Bool = try FaberSermo.decodeOpener(opener, as: Bool.self, route: route)
+            return try apple_app_set_launch_at_login(enabled)
+        case "apple:notify/request_auth":
+            let cb: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            try apple_notify_request_auth(cb)
+            return nil
+        case "apple:notify/is_allowed":
+            return try apple_notify_is_allowed()
+        case "apple:notify/post":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_notify_post(args)
+        case "apple:notify/remove":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            try apple_notify_remove(id)
+            return nil
+        case "apple:macos/menubar/set_button":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            try apple_macos_menubar_set_button(args)
+            return nil
+        case "apple:macos/menubar/set_menu":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_menubar_set_menu(args)
+        case "apple:macos/menubar/remove":
+            try apple_macos_menubar_remove()
+            return nil
+        case "apple:macos/window/open":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_window_open(args)
+        case "apple:macos/window/set_content":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_window_set_content(args)
+        case "apple:macos/window/set_title":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_window_set_title(args)
+        case "apple:macos/window/set_frame":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_window_set_frame(args)
+        case "apple:macos/window/show":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_window_show(id)
+        case "apple:macos/window/hide":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_window_hide(id)
+        case "apple:macos/window/close":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_window_close(id)
+        case "apple:macos/window/is_visible":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_window_is_visible(id)
+        case "apple:macos/hotkey/register":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_hotkey_register(args)
+        case "apple:macos/hotkey/unregister":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_hotkey_unregister(id)
+        case "apple:macos/hotkey/unregister_all":
+            try apple_macos_hotkey_unregister_all()
+            return nil
+        case "apple:macos/hotkey/list":
+            return try apple_macos_hotkey_list()
+        case "apple:macos/hotkey/modifier_flags":
+            return try apple_macos_hotkey_modifier_flags()
+        case "apple:macos/accessibility/is_trusted":
+            return try apple_macos_accessibility_is_trusted()
+        case "apple:macos/accessibility/request_trust":
+            return try apple_macos_accessibility_request_trust()
+        case "apple:macos/windows/screens":
+            return try apple_macos_windows_screens()
+        case "apple:macos/windows/focused":
+            return try apple_macos_windows_focused()
+        case "apple:macos/windows/list":
+            return try apple_macos_windows_list()
+        case "apple:macos/windows/set_frame":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_windows_set_frame(args)
+        case "apple:macos/windows/set_focused_frame":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_windows_set_focused_frame(args)
+        case "apple:macos/windows/focus":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_windows_focus(args)
         default:
             throw FaberSermoFault(kind: "unavailable", message: "unsupported ad route: \(route)")
         }

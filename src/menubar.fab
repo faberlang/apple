@@ -1,0 +1,25 @@
++++ toml
+locale = "en"
+
++++ faber
+# macOS menu bar status item and declarative NSMenu (`apple:macos/menubar/*`),
+# implemented by `FaberAppleHost` / `FaberAppleMenubar`.
+
+answer 'apple:macos/menubar/set_button' (list<string> args) external → void
+answer 'apple:macos/menubar/set_menu' (list<string> args) external → bool
+answer 'apple:macos/menubar/remove' () external → void
+
+@ public
+fn set_button(string symbol, string title, string tooltip) → void {
+    call 'apple:macos/menubar/set_button' ([symbol, title, tooltip]) ⊥ pass
+}
+
+@ public
+fn set_menu(string items_json, string action_route, string open_route) → bool {
+    return call 'apple:macos/menubar/set_menu' ([items_json, action_route, open_route]) ⊥ false
+}
+
+@ public
+fn remove() → void {
+    call 'apple:macos/menubar/remove' ⊥ pass
+}

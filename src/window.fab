@@ -1,0 +1,75 @@
++++ toml
+locale = "en"
+
++++ faber
+# macOS app windows and floating HUD panels (`apple:macos/window/*`),
+# implemented by `FaberAppleHost` / `FaberAppleWindow`.
+
+answer 'apple:macos/window/open' (list<string> args) external → bool
+answer 'apple:macos/window/set_content' (list<string> args) external → bool
+answer 'apple:macos/window/set_title' (list<string> args) external → bool
+answer 'apple:macos/window/set_frame' (list<string> args) external → bool
+answer 'apple:macos/window/show' (string id) external → bool
+answer 'apple:macos/window/hide' (string id) external → bool
+answer 'apple:macos/window/close' (string id) external → bool
+answer 'apple:macos/window/is_visible' (string id) external → bool
+
+@ public
+fn open_window(
+    string id,
+    string title,
+    f64 width,
+    f64 height,
+    string style,
+    string mode,
+    string content,
+    string close_route,
+    string action_route
+) → bool {
+    return call 'apple:macos/window/open' ([
+        id,
+        title,
+        "§"(width),
+        "§"(height),
+        style,
+        mode,
+        content,
+        close_route,
+        action_route
+    ]) ⊥ false
+}
+
+@ public
+fn set_content(string id, string mode, string content) → bool {
+    return call 'apple:macos/window/set_content' ([id, mode, content]) ⊥ false
+}
+
+@ public
+fn set_title(string id, string title) → bool {
+    return call 'apple:macos/window/set_title' ([id, title]) ⊥ false
+}
+
+@ public
+fn set_frame(string id, f64 x, f64 y, f64 width, f64 height) → bool {
+    return call 'apple:macos/window/set_frame' ([id, "§"(x), "§"(y), "§"(width), "§"(height)]) ⊥ false
+}
+
+@ public
+fn show(string id) → bool {
+    return call 'apple:macos/window/show' (id) ⊥ false
+}
+
+@ public
+fn hide(string id) → bool {
+    return call 'apple:macos/window/hide' (id) ⊥ false
+}
+
+@ public
+fn close(string id) → bool {
+    return call 'apple:macos/window/close' (id) ⊥ false
+}
+
+@ public
+fn is_visible(string id) → bool {
+    return call 'apple:macos/window/is_visible' (id) ⊥ false
+}
