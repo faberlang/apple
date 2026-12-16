@@ -101,10 +101,12 @@ extension FaberMatrix: Equatable where Element: Equatable {
 
 extension FaberMatrix: CustomStringConvertible {
     public var description: String {
-        "[" + (0..<rows).map { row in
-            "[" + (0..<cols).map { col in
+        let rowStrings: [String] = (0..<rows).map { row in
+            let cellStrings: [String] = (0..<cols).map { col in
                 String(describing: data[row * cols + col])
-            }.joined(separator: ", ") + "]"
-        }.joined(separator: ", ") + "]"
+            }
+            return "[\(cellStrings.joined(separator: ", "))]"
+        }
+        return "[\(rowStrings.joined(separator: ", "))]"
     }
 }
