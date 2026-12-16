@@ -1,0 +1,36 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple filesystem routes (`apple:fs/*`), implemented by `FaberAppleHost`.
+
+answer 'apple:fs/read_text' (string path) external → string
+answer 'apple:fs/write_text' (list<string> args) external → bool
+answer 'apple:fs/exists' (string path) external → bool
+answer 'apple:fs/documents_dir' () external → string
+answer 'apple:fs/caches_dir' () external → string
+
+@ public
+fn read_text(string path) → string {
+    return call 'apple:fs/read_text' (path) ⊥ ""
+}
+
+@ public
+fn write_text(string path, string content) → bool {
+    return call 'apple:fs/write_text' ([path, content]) ⊥ false
+}
+
+@ public
+fn exists(string path) → bool {
+    return call 'apple:fs/exists' (path) ⊥ false
+}
+
+@ public
+fn documents_dir() → string {
+    return call 'apple:fs/documents_dir' ⊥ ""
+}
+
+@ public
+fn caches_dir() → string {
+    return call 'apple:fs/caches_dir' ⊥ ""
+}

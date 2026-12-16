@@ -1,0 +1,29 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./apple"
+import from "./greeter"
+
+const string TAPS_KEY = "hello_apple.taps"
+
+@ public
+fn greeting_summary(string name) → string {
+    let string platform ← apple.platform()
+    let string model ← apple.device_model()
+    let int taps ← apple.get_int(TAPS_KEY)
+    let greeter.GreetingReport report ← greeter.format_report(name, platform, model, taps)
+    return report.headline
+}
+
+@ public
+fn record_tap() → int {
+    let int next ← apple.get_int(TAPS_KEY) + 1
+    apple.set_int(TAPS_KEY, next)
+    apple.log("hello-apple tap #§ at §"(next, apple.now_secs()))
+    return next
+}
+
+answer 'app:status' () → string {
+    return greeting_summary("Apple")
+}

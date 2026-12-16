@@ -1,0 +1,15 @@
+[package]
+name = "hello-apple"
+version = "0.1.0"
+edition = "balbus"
+
+[locale]
+locale = "en"
+
+[paths]
+source = "src"
+entry = "main.fab"
+
+[routes]
+apple = "@faberlang/apple"
+app = "@faberlang/hello-apple"

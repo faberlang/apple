@@ -1,0 +1,42 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple operating system routes (`apple:os/*`), implemented by `FaberAppleHost`.
+
+answer 'apple:os/home_dir' () external → string
+answer 'apple:os/env' (string key) external → string
+answer 'apple:os/now_secs' () external → int
+answer 'apple:os/log' (string message) external → void
+answer 'apple:os/platform' () external → string
+answer 'apple:os/device_model' () external → string
+
+@ public
+fn home_dir() → string {
+    return call 'apple:os/home_dir' ⊥ ""
+}
+
+@ public
+fn env(string key) → string {
+    return call 'apple:os/env' (key) ⊥ ""
+}
+
+@ public
+fn now_secs() → int {
+    return call 'apple:os/now_secs' ⊥ 0
+}
+
+@ public
+fn log(string message) → void {
+    call 'apple:os/log' (message) ⊥ pass
+}
+
+@ public
+fn platform() → string {
+    return call 'apple:os/platform' ⊥ "unknown"
+}
+
+@ public
+fn device_model() → string {
+    return call 'apple:os/device_model' ⊥ "unknown"
+}

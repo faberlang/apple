@@ -1,0 +1,24 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pure Faber domain logic shared identically across macOS and iOS.
+
+@ public
+class GreetingReport {
+    let string headline
+    let string platform
+    let string model
+    let int taps
+}
+
+@ public
+fn format_report(string name, string platform, string model, int taps) → GreetingReport {
+    let string headline ← "Salve, §! Running on § (§) — § taps."(name, platform, model, taps)
+    return GreetingReport {
+        headline ← headline,
+        platform ← platform,
+        model ← model,
+        taps ← taps
+    }
+}

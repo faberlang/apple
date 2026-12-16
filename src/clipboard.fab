@@ -1,0 +1,18 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple clipboard routes (`apple:clipboard/*`), implemented by `FaberAppleHost`.
+
+answer 'apple:clipboard/get_text' () external → string
+answer 'apple:clipboard/set_text' (string text) external → void
+
+@ public
+fn get_text() → string {
+    return call 'apple:clipboard/get_text' ⊥ ""
+}
+
+@ public
+fn set_text(string text) → void {
+    call 'apple:clipboard/set_text' (text) ⊥ pass
+}

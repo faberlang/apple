@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+echo "==> Running SwiftPM tests (macOS)"
+swift test --package-path "$ROOT"
+
+TMP="$(mktemp -d)"
+cleanup() {
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP"
+}
+trap cleanup EXIT
+
+check_swift6_sdk() {
+    local label="$1"
+    local sdk_name="$2"
+    local target="$3"
+    local sdk_path
+    if ! sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path 2>/dev/null)"; then
+        echo "==> Skipping $label ($sdk_name SDK not installed)"
+        return 0
+    fi
+    local out="$TMP/build-$label"
+    mkdir -p "$out"
+    echo "==> Swift 6 strict-concurrency compile: $label ($target)"
+    swiftc -swift-version 6 -sdk "$sdk_path" -target "$target" \
+        -parse-as-library -wmo -emit-module -module-name FaberRuntime \
+        -emit-module-path "$out/FaberRuntime.swiftmodule" \
+        "$ROOT"/Sources/FaberRuntime/*.swift -o "$out/FaberRuntime.o" -c
+    swiftc -swift-version 6 -sdk "$sdk_path" -target "$target" \
+        -parse-as-library -wmo -emit-module -module-name FaberApple \
+        -I "$out" -emit-module-path "$out/FaberApple.swiftmodule" \
+        "$ROOT"/Sources/FaberApple/*.swift -o "$out/FaberApple.o" -c
+}
+
+check_swift6_sdk macos macosx arm64-apple-macos15.0
+check_swift6_sdk iphoneos iphoneos arm64-apple-ios18.0
+check_swift6_sdk iphonesimulator iphonesimulator arm64-apple-ios18.0-simulator
+
+FABER_BIN="${FABER:-$(command -v faber || true)}"
+if [[ -n "$FABER_BIN" ]]; then
+    echo "==> Running faber check on src/*.fab and examples/hello-apple"
+    for f in "$ROOT"/src/*.fab; do
+        "$FABER_BIN" check "$f"
+    done
+    "$FABER_BIN" check "$ROOT/examples/hello-apple/src/main.fab"
+else
+    echo "==> Skipping faber check (faber CLI not found in PATH)"
+fi
+
+echo "==> All checks passed"

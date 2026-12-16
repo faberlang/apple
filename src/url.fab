@@ -1,0 +1,12 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple URL opening route (`apple:url/open`), implemented by `FaberAppleHost`.
+
+answer 'apple:url/open' (string url) external → bool
+
+@ public
+fn open(string url) → bool {
+    return call 'apple:url/open' (url) ⊥ false
+}
