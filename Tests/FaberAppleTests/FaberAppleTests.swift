@@ -311,4 +311,77 @@ final class FaberAppleTests: XCTestCase {
         try FaberSermo.open("@faberlang/apple:app/notify_ui", opener: "ignored").readVoid()
         XCTAssertEqual(box.tokenTopics, ["jobs"])
     }
+
+    func testJSONQueryEncodingAndSermoRoutes() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let doc = """
+        {
+          "ok": true,
+          "zero": 0,
+          "one": 1,
+          "ratio": 3.5,
+          "empty": null,
+          "nested": { "title": "Salve", "flag": false },
+          "items": [
+            { "id": "run_1", "tags": ["a", "b"] },
+            { "id": "run_2", "tags": [] }
+          ]
+        }
+        """
+
+        // has: nested keys, array indexing, booleans/numbers vs null/missing
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:json/has", opener: [doc, "ok"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:json/has", opener: [doc, "nested.flag"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:json/has", opener: [doc, "items.0.id"]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:json/has", opener: [doc, "empty"]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:json/has", opener: [doc, "items.9.id"]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:json/has", opener: [doc, "items.nope"]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:json/has", opener: ["{bad", "ok"]).readBool())
+
+        // get: distinguishes booleans from 0/1 ints, extracts scalars & nested subtrees, empty on null/missing
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "ok"]).readText(), "true")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "nested.flag"]).readText(), "false")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "zero"]).readText(), "0")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "one"]).readText(), "1")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "ratio"]).readText(), "3.5")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "nested.title"]).readText(), "Salve")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "items.0.id"]).readText(), "run_1")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "items.0.tags.1"]).readText(), "b")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "empty"]).readText(), "")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/get", opener: [doc, "missing.path"]).readText(), "")
+
+        // len: root object, nested arrays/objects, scalar/missing -> 0
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: [doc, ""]).readInt(), 7)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: [doc, "items"]).readInt(), 2)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: [doc, "items.0.tags"]).readInt(), 2)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: [doc, "nested"]).readInt(), 2)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: [doc, "nested.title"]).readInt(), 0)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: [doc, "missing"]).readInt(), 0)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: ["[1,2,3]", ""]).readInt(), 3)
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/len", opener: ["not json", ""]).readInt(), 0)
+
+        // raw: subtree and root re-serialization including null and scalars
+        XCTAssertEqual(
+            try FaberSermo.open("@faberlang/apple:json/raw", opener: [doc, "items.0.tags"]).readText(),
+            "[\"a\",\"b\"]"
+        )
+        XCTAssertEqual(
+            try FaberSermo.open("@faberlang/apple:json/raw", opener: [doc, "nested"]).readText(),
+            "{\"flag\":false,\"title\":\"Salve\"}"
+        )
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/raw", opener: [doc, "empty"]).readText(), "null")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/raw", opener: [doc, "missing"]).readText(), "")
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/raw", opener: ["[1, true]", ""]).readText(), "[1,true]")
+
+        // quote: escapes quotes, backslashes, control chars, preserves Unicode and slashes
+        let quoted = try FaberSermo.open(
+            "@faberlang/apple:json/quote",
+            opener: "hi \"faber\" \\\n\t\u{0007}https://a/b — 🚀"
+        ).readText()
+        XCTAssertEqual(quoted, "\"hi \\\"faber\\\" \\\\\\n\\t\\u0007https://a/b — 🚀\"")
+        let decoded = try JSONDecoder().decode(String.self, from: Data(quoted.utf8))
+        XCTAssertEqual(decoded, "hi \"faber\" \\\n\t\u{0007}https://a/b — 🚀")
+    }
 }

@@ -151,6 +151,52 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleURL.open(url)
     }
 
+    // MARK: - apple:json/*
+
+    open func apple_json_has(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:json/has expects [jsonStr, dotPath]"
+            )
+        }
+        return FaberAppleJSON.has(json: args[0], path: args[1])
+    }
+
+    open func apple_json_get(_ args: [String]) throws -> String {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:json/get expects [jsonStr, dotPath]"
+            )
+        }
+        return FaberAppleJSON.get(json: args[0], path: args[1])
+    }
+
+    open func apple_json_len(_ args: [String]) throws -> Int {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:json/len expects [jsonStr, dotPath]"
+            )
+        }
+        return FaberAppleJSON.len(json: args[0], path: args[1])
+    }
+
+    open func apple_json_raw(_ args: [String]) throws -> String {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:json/raw expects [jsonStr, dotPath]"
+            )
+        }
+        return FaberAppleJSON.raw(json: args[0], path: args[1])
+    }
+
+    open func apple_json_quote(_ text: String) throws -> String {
+        FaberAppleJSON.quote(text)
+    }
+
     // MARK: - apple:app/*
 
     open func apple_app_run(_ args: [String]) throws {
@@ -529,6 +575,21 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:url/open":
             let raw: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_url_open(raw)
+        case "apple:json/has":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_json_has(args)
+        case "apple:json/get":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_json_get(args)
+        case "apple:json/len":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_json_len(args)
+        case "apple:json/raw":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_json_raw(args)
+        case "apple:json/quote":
+            let text: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_json_quote(text)
         case "apple:app/run":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             try apple_app_run(args)

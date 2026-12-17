@@ -1,0 +1,37 @@
++++ toml
+locale = "en"
+
++++ faber
+# Foundation-backed JSON query and encoding (`apple:json/*`),
+# implemented by `FaberAppleHost` / `FaberAppleJSON`.
+
+answer 'apple:json/has' (list<string> args) external → bool
+answer 'apple:json/get' (list<string> args) external → string
+answer 'apple:json/len' (list<string> args) external → int
+answer 'apple:json/raw' (list<string> args) external → string
+answer 'apple:json/quote' (string text) external → string
+
+@ public
+fn has(string json_str, string dot_path) → bool {
+    return call 'apple:json/has' ([json_str, dot_path]) ⊥ false
+}
+
+@ public
+fn get(string json_str, string dot_path) → string {
+    return call 'apple:json/get' ([json_str, dot_path]) ⊥ ""
+}
+
+@ public
+fn len(string json_str, string dot_path) → int {
+    return call 'apple:json/len' ([json_str, dot_path]) ⊥ 0
+}
+
+@ public
+fn raw(string json_str, string dot_path) → string {
+    return call 'apple:json/raw' ([json_str, dot_path]) ⊥ ""
+}
+
+@ public
+fn quote(string text) → string {
+    return call 'apple:json/quote' (text) ⊥ «""»
+}
