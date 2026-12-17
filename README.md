@@ -9,6 +9,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:os/*` & `apple:macos/power/*`: `home_dir`, `env`, `now_secs`, `now_ms`, `log`, `platform`, `device_model`, `power/source`
   - `apple:fs/*`: `read_text`, `write_text`, `exists`, `documents_dir`, `caches_dir`, `app_support_dir`, `list_dir`, `is_dir`, `mkdir_all`, `remove`
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
+  - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get`, `set`, `delete`, `exists`)
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
   - `apple:url/open`: system URL opening (macOS `NSWorkspace` / iOS, tvOS, visionOS `UIApplication`)
   - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
@@ -21,7 +22,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/hotkey/*`: global shortcuts via Carbon `RegisterEventHotKey` (`register`, `unregister`, `unregister_all`, `list`) and live `modifier_flags`
   - `apple:macos/accessibility/*` & `apple:macos/windows/*`: Accessibility trust (`is_trusted`, `request_trust`), top-left-normalized `NSScreen` geometry (`screens`), and `AXUIElement` window inspection, focusing, moving, and resizing (`focused`, `list`, `set_frame`, `set_focused_frame`, `focus`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`) under route namespace `@faberlang/apple`.
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 
 ## Bidirectional Events (Host → Faber Callbacks)
