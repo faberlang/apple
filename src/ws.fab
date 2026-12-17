@@ -1,0 +1,43 @@
++++ toml
+locale = "en"
+
++++ faber
+# Persistent bidirectional WebSocket client (`apple:ws/*`) backed by
+# URLSessionWebSocketTask, implemented by `FaberAppleHost` / `FaberAppleWebSocket`.
+
+answer 'apple:ws/connect' (list<string> args) external → bool
+answer 'apple:ws/send' (list<string> args) external → bool
+answer 'apple:ws/ping' (string id) external → bool
+answer 'apple:ws/close' (list<string> args) external → bool
+answer 'apple:ws/state' (string id) external → string
+
+@ public
+fn connect(
+    string id,
+    string url,
+    string headers_json,
+    string message_route,
+    string state_route
+) → bool {
+    return call 'apple:ws/connect' ([id, url, headers_json, message_route, state_route]) ⊥ false
+}
+
+@ public
+fn send(string id, string text) → bool {
+    return call 'apple:ws/send' ([id, text]) ⊥ false
+}
+
+@ public
+fn ping(string id) → bool {
+    return call 'apple:ws/ping' (id) ⊥ false
+}
+
+@ public
+fn close(string id, int code, string reason) → bool {
+    return call 'apple:ws/close' ([id, "§"(code), reason]) ⊥ false
+}
+
+@ public
+fn state(string id) → string {
+    return call 'apple:ws/state' (id) ⊥ "none"
+}

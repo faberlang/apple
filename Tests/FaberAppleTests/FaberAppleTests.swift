@@ -78,6 +78,7 @@ final class FaberAppleTests: XCTestCase {
     }
 
     override func tearDown() {
+        FaberAppleWebSocket.closeAll()
         FaberAppleHTTP.cancelAll()
         FaberAppleHTTP.setSession(nil)
         StubHTTPURLProtocol.configure(delayMs: 0, handler: nil)
@@ -603,5 +604,74 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertEqual(decodedCancel.id, "req_slow")
         XCTAssertFalse(decodedCancel.ok)
         XCTAssertEqual(decodedCancel.error, "cancelled")
+    }
+
+    func testWebSocketPayloadFormattingAndLifecycleViaSermo() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        // JSON payload formatting.
+        let msgJSON = FaberAppleWebSocket.encodeMessage(FaberAppleWSMessage(id: "stream", text: "ping"))
+        let decodedMsg = try JSONDecoder().decode(FaberAppleWSMessage.self, from: Data(msgJSON.utf8))
+        XCTAssertEqual(decodedMsg, FaberAppleWSMessage(id: "stream", text: "ping"))
+
+        let stateJSON = FaberAppleWebSocket.encodeStateEvent(
+            FaberAppleWSStateEvent(id: "stream", state: "closed", code: 1000, detail: "bye")
+        )
+        let decodedState = try JSONDecoder().decode(FaberAppleWSStateEvent.self, from: Data(stateJSON.utf8))
+        XCTAssertEqual(
+            decodedState,
+            FaberAppleWSStateEvent(id: "stream", state: "closed", code: 1000, detail: "bye")
+        )
+
+        // Unknown socket queries fail cleanly.
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:ws/state", opener: "missing").readText(), "none")
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:ws/send", opener: ["missing", "hi"]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:ws/ping", opener: "missing").readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:ws/close", opener: ["missing"]).readBool())
+
+        // Invalid URLs and malformed headers are rejected synchronously.
+        XCTAssertFalse(try FaberSermo.open(
+            "@faberlang/apple:ws/connect",
+            opener: ["", "wss://127.0.0.1:9/ws", "", "@test/ws:msg", "@test/ws:state"]
+        ).readBool())
+        XCTAssertFalse(try FaberSermo.open(
+            "@faberlang/apple:ws/connect",
+            opener: ["bad_scheme", "https://127.0.0.1:9/ws", "", "@test/ws:msg", "@test/ws:state"]
+        ).readBool())
+        XCTAssertFalse(try FaberSermo.open(
+            "@faberlang/apple:ws/connect",
+            opener: ["bad_hdr", "ws://127.0.0.1:9/ws", "{invalid", "@test/ws:msg", "@test/ws:state"]
+        ).readBool())
+
+        // Connect -> state == "connecting" -> explicit close dispatches closed state on MainActor.
+        let closedExp = expectation(description: "ws close dispatches state callback")
+        var closedPayload = ""
+        FaberSermo.registerRoute("@test/ws:state") { opener in
+            XCTAssertTrue(Thread.isMainThread)
+            closedPayload = (opener as? String) ?? ""
+            closedExp.fulfill()
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:ws/connect",
+            opener: ["radio", "ws://127.0.0.1:1/ws", #"{"Authorization":"Bearer t"}"#, "@test/ws:msg", "@test/ws:state"]
+        ).readBool())
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:ws/state", opener: "radio").readText(), "connecting")
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:ws/close",
+            opener: ["radio", "1000", "client shutdown"]
+        ).readBool())
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:ws/state", opener: "radio").readText(), "closed")
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:ws/close", opener: ["radio"]).readBool())
+
+        wait(for: [closedExp], timeout: 2.0)
+        let closedEvent = try JSONDecoder().decode(FaberAppleWSStateEvent.self, from: Data(closedPayload.utf8))
+        XCTAssertEqual(closedEvent.id, "radio")
+        XCTAssertEqual(closedEvent.state, "closed")
+        XCTAssertEqual(closedEvent.code, 1000)
+        XCTAssertEqual(closedEvent.detail, "client shutdown")
     }
 }

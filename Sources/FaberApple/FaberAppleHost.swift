@@ -222,6 +222,54 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleHTTP.cancel(id: id)
     }
 
+    // MARK: - apple:ws/*
+
+    open func apple_ws_connect(_ args: [String]) throws -> Bool {
+        guard args.count >= 5 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:ws/connect expects [id, url, headersJson, messageRoute, stateRoute]"
+            )
+        }
+        return FaberAppleWebSocket.connect(
+            id: args[0],
+            url: args[1],
+            headersJSON: args[2],
+            messageRoute: args[3],
+            stateRoute: args[4]
+        )
+    }
+
+    open func apple_ws_send(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:ws/send expects [id, text]"
+            )
+        }
+        return FaberAppleWebSocket.send(id: args[0], text: args[1])
+    }
+
+    open func apple_ws_ping(_ id: String) throws -> Bool {
+        FaberAppleWebSocket.ping(id: id)
+    }
+
+    open func apple_ws_close(_ args: [String]) throws -> Bool {
+        guard args.count >= 1 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:ws/close expects [id, code?, reason?]"
+            )
+        }
+        let code = args.count > 1 ? (Int(args[1]) ?? 1000) : 1000
+        let reason = args.count > 2 ? args[2] : ""
+        return FaberAppleWebSocket.close(id: args[0], code: code, reason: reason)
+    }
+
+    open func apple_ws_state(_ id: String) throws -> String {
+        FaberAppleWebSocket.state(id: id)
+    }
+
     // MARK: - apple:app/*
 
     open func apple_app_run(_ args: [String]) throws {
@@ -621,6 +669,21 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:http/cancel":
             let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_http_cancel(id)
+        case "apple:ws/connect":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_ws_connect(args)
+        case "apple:ws/send":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_ws_send(args)
+        case "apple:ws/ping":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_ws_ping(id)
+        case "apple:ws/close":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_ws_close(args)
+        case "apple:ws/state":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_ws_state(id)
         case "apple:app/run":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             try apple_app_run(args)
