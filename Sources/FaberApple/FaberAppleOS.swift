@@ -2,6 +2,9 @@ import Foundation
 #if canImport(OSLog)
 import OSLog
 #endif
+#if os(macOS)
+import IOKit.ps
+#endif
 
 /// Cross-Apple operating system helpers backing `apple:os/*` routes.
 public enum FaberAppleOS {
@@ -18,6 +21,31 @@ public enum FaberAppleOS {
     /// Current Unix timestamp in whole seconds.
     public static func nowSecs() -> Int {
         Int(Date().timeIntervalSince1970)
+    }
+
+    /// Current Unix timestamp in milliseconds.
+    public static func nowMs() -> Int {
+        Int(Date().timeIntervalSince1970 * 1000.0)
+    }
+
+    /// Current macOS power source: `"ac"`, `"battery"`, or `"unknown"` (`"unknown"` on non-macOS).
+    public static func powerSource() -> String {
+        #if os(macOS)
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let rawType = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() as String?
+        else {
+            return "unknown"
+        }
+        if rawType == kIOPSACPowerValue {
+            return "ac"
+        }
+        if rawType == kIOPSBatteryPowerValue {
+            return "battery"
+        }
+        return "unknown"
+        #else
+        return "unknown"
+        #endif
     }
 
     /// Emit a diagnostic message through Apple's unified logging system.

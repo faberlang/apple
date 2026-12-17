@@ -868,4 +868,51 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertNotEqual(Darwin.kill(pidBox.childPid, 0), 0)
         #endif
     }
+
+    func testDirectoryStorageNowMsAndPowerSourceRoutes() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("faber-apple-fs-ext-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let nested = base.appendingPathComponent("a/b/c").path
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:fs/is_dir", opener: nested).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:fs/mkdir_all", opener: nested).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:fs/is_dir", opener: nested).readBool())
+
+        let fileA = base.appendingPathComponent("a/b/c/z.txt").path
+        let fileB = base.appendingPathComponent("a/b/c/a.txt").path
+        XCTAssertTrue(FaberAppleFS.writeText(path: fileA, content: "z"))
+        XCTAssertTrue(FaberAppleFS.writeText(path: fileB, content: "a"))
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:fs/is_dir", opener: fileA).readBool())
+
+        let listedJSON = try FaberSermo.open("@faberlang/apple:fs/list_dir", opener: nested).readText()
+        let listed = try JSONDecoder().decode([String].self, from: Data(listedJSON.utf8))
+        XCTAssertEqual(listed, ["a.txt", "z.txt"])
+
+        let missingList = try FaberSermo.open(
+            "@faberlang/apple:fs/list_dir",
+            opener: base.appendingPathComponent("does-not-exist").path
+        ).readText()
+        XCTAssertEqual(missingList, "[]")
+
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:fs/remove", opener: fileA).readBool())
+        XCTAssertFalse(FaberAppleFS.exists(fileA))
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:fs/remove", opener: base.path).readBool())
+        XCTAssertFalse(FaberAppleFS.exists(base.path))
+
+        let supportDir = try FaberSermo.open("@faberlang/apple:fs/app_support_dir").readText()
+        XCTAssertFalse(supportDir.isEmpty)
+
+        let secs = try FaberSermo.open("@faberlang/apple:os/now_secs").readInt()
+        let ms = try FaberSermo.open("@faberlang/apple:os/now_ms").readInt()
+        XCTAssertGreaterThan(ms, 1_700_000_000_000)
+        XCTAssertLessThan(abs(ms / 1000 - secs), 5)
+
+        let power = try FaberSermo.open("@faberlang/apple:macos/power/source").readText()
+        let validPower: Set<String> = ["ac", "battery", "unknown"]
+        XCTAssertTrue(validPower.contains(power), "unexpected power source: \(power)")
+    }
 }

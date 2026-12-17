@@ -9,6 +9,11 @@ answer 'apple:fs/write_text' (list<string> args) external → bool
 answer 'apple:fs/exists' (string path) external → bool
 answer 'apple:fs/documents_dir' () external → string
 answer 'apple:fs/caches_dir' () external → string
+answer 'apple:fs/app_support_dir' () external → string
+answer 'apple:fs/list_dir' (string path) external → string
+answer 'apple:fs/is_dir' (string path) external → bool
+answer 'apple:fs/mkdir_all' (string path) external → bool
+answer 'apple:fs/remove' (string path) external → bool
 
 @ public
 fn read_text(string path) → string {
@@ -33,4 +38,29 @@ fn documents_dir() → string {
 @ public
 fn caches_dir() → string {
     return call 'apple:fs/caches_dir' ⊥ ""
+}
+
+@ public
+fn app_support_dir() → string {
+    return call 'apple:fs/app_support_dir' ⊥ ""
+}
+
+@ public
+fn list_dir(string path) → string {
+    return call 'apple:fs/list_dir' (path) ⊥ "[]"
+}
+
+@ public
+fn is_dir(string path) → bool {
+    return call 'apple:fs/is_dir' (path) ⊥ false
+}
+
+@ public
+fn mkdir_all(string path) → bool {
+    return call 'apple:fs/mkdir_all' (path) ⊥ false
+}
+
+@ public
+fn remove(string path) → bool {
+    return call 'apple:fs/remove' (path) ⊥ false
 }
