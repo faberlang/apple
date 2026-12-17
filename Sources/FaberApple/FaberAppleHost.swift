@@ -205,6 +205,10 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleApp.setLaunchAtLogin(enabled)
     }
 
+    open func apple_app_notify_ui(_ topic: String) throws {
+        FaberAppleApp.notifyUI(topic: topic)
+    }
+
     // MARK: - apple:notify/*
 
     open func apple_notify_request_auth(_ callbackRoute: String) throws {
@@ -552,6 +556,10 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:app/set_launch_at_login":
             let enabled: Bool = try FaberSermo.decodeOpener(opener, as: Bool.self, route: route)
             return try apple_app_set_launch_at_login(enabled)
+        case "apple:app/notify_ui":
+            let topic: String = try FaberSermo.decodeOptionalOpener(opener, as: String.self, route: route) ?? ""
+            try apple_app_notify_ui(topic)
+            return nil
         case "apple:notify/request_auth":
             let cb: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             try apple_notify_request_auth(cb)
