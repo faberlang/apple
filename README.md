@@ -12,13 +12,14 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
   - `apple:url/open`: system URL opening (macOS `NSWorkspace` / iOS, tvOS, visionOS `UIApplication`)
   - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
+  - `apple:http/*`: asynchronous `URLSession` HTTP client with cancellation (`request`, `cancel`)
   - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`), and SwiftUI state invalidation (`notify_ui`)
   - `apple:notify/*`: `UNUserNotificationCenter` authorization, local notification posting with click callbacks, and removal (`request_auth`, `is_allowed`, `post`, `remove`)
   - `apple:macos/menubar/*`: `NSStatusItem` button (`set_button`), declarative JSON `NSMenu` with click/open callbacks (`set_menu`), and `remove`
   - `apple:macos/window/*`: native `NSWindow` / floating utility & HUD `NSPanel` with `WKWebView` (JS→Faber `window.webkit.messageHandlers.faber.postMessage`) or native text mode (`open`, `set_content`, `set_title`, `set_frame`, `show`, `hide`, `close`, `is_visible`)
   - `apple:macos/hotkey/*`: global shortcuts via Carbon `RegisterEventHotKey` (`register`, `unregister`, `unregister_all`, `list`) and live `modifier_flags`
   - `apple:macos/accessibility/*` & `apple:macos/windows/*`: Accessibility trust (`is_trusted`, `request_trust`), top-left-normalized `NSScreen` geometry (`screens`), and `AXUIElement` window inspection, focusing, moving, and resizing (`focused`, `list`, `set_frame`, `set_focused_frame`, `focus`)
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`) under route namespace `@faberlang/apple`.
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 
 ## Bidirectional Events (Host → Faber Callbacks)

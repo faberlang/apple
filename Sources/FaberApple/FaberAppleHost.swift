@@ -197,6 +197,31 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleJSON.quote(text)
     }
 
+    // MARK: - apple:http/*
+
+    open func apple_http_request(_ args: [String]) throws -> Bool {
+        guard args.count >= 7 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:http/request expects [id, method, url, headersJson, body, timeoutMs, callbackRoute]"
+            )
+        }
+        let timeoutMs = Int(args[5]) ?? 30_000
+        return FaberAppleHTTP.request(
+            id: args[0],
+            method: args[1],
+            url: args[2],
+            headersJSON: args[3],
+            body: args[4],
+            timeoutMs: timeoutMs,
+            callbackRoute: args[6]
+        )
+    }
+
+    open func apple_http_cancel(_ id: String) throws -> Bool {
+        FaberAppleHTTP.cancel(id: id)
+    }
+
     // MARK: - apple:app/*
 
     open func apple_app_run(_ args: [String]) throws {
@@ -590,6 +615,12 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:json/quote":
             let text: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_json_quote(text)
+        case "apple:http/request":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_http_request(args)
+        case "apple:http/cancel":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_http_cancel(id)
         case "apple:app/run":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             try apple_app_run(args)
