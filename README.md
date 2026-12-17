@@ -6,8 +6,8 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
 
 - **`FaberRuntime`** (SwiftPM library): The Swift runtime required by Faber-generated Swift code (`FaberSermo`, `FaberRuntimeError`, `FaberConsole`, `FaberClock`, `FaberTensor`, `FaberMatrix`, `FaberRegex`, `Magnus`, `FaberLaneLaunch`).
 - **`FaberApple`** (SwiftPM library): Swift 6 concurrency-safe Apple host helpers and `FaberAppleHost`, implementing standard `@faberlang/apple:*` routes across Apple platforms:
-  - `apple:os/*`: `home_dir`, `env`, `now_secs`, `log`, `platform`, `device_model`
-  - `apple:fs/*`: `read_text`, `write_text`, `exists`, `documents_dir`, `caches_dir`
+  - `apple:os/*` & `apple:macos/power/*`: `home_dir`, `env`, `now_secs`, `now_ms`, `log`, `platform`, `device_model`, `power/source`
+  - `apple:fs/*`: `read_text`, `write_text`, `exists`, `documents_dir`, `caches_dir`, `app_support_dir`, `list_dir`, `is_dir`, `mkdir_all`, `remove`
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
   - `apple:url/open`: system URL opening (macOS `NSWorkspace` / iOS, tvOS, visionOS `UIApplication`)

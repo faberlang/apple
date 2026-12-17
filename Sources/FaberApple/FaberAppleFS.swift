@@ -42,4 +42,59 @@ public enum FaberAppleFS {
     public static func cachesDir() -> String {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.path ?? ""
     }
+
+    /// App/user Application Support directory path.
+    public static func appSupportDir() -> String {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?.path ?? ""
+    }
+
+    /// Return a sorted JSON array of directory entry names at `path`, or `"[]"` if unreadable.
+    public static func listDir(_ path: String) -> String {
+        let resolved = resolvePath(path)
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: resolved) else {
+            return "[]"
+        }
+        let sorted = entries.sorted()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        guard let data = try? encoder.encode(sorted),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return "[]"
+        }
+        return json
+    }
+
+    /// Whether `path` exists and is a directory.
+    public static func isDir(_ path: String) -> Bool {
+        let resolved = resolvePath(path)
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: resolved, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
+    /// Create `path` and any missing intermediate parent directories.
+    @discardableResult
+    public static func mkdirAll(_ path: String) -> Bool {
+        let resolved = resolvePath(path)
+        guard !resolved.isEmpty else { return false }
+        do {
+            try FileManager.default.createDirectory(atPath: resolved, withIntermediateDirectories: true)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Remove the file or directory tree at `path`.
+    @discardableResult
+    public static func remove(_ path: String) -> Bool {
+        let resolved = resolvePath(path)
+        guard !resolved.isEmpty else { return false }
+        do {
+            try FileManager.default.removeItem(atPath: resolved)
+            return true
+        } catch {
+            return false
+        }
+    }
 }

@@ -7,9 +7,11 @@ locale = "en"
 answer 'apple:os/home_dir' () external → string
 answer 'apple:os/env' (string key) external → string
 answer 'apple:os/now_secs' () external → int
+answer 'apple:os/now_ms' () external → int
 answer 'apple:os/log' (string message) external → void
 answer 'apple:os/platform' () external → string
 answer 'apple:os/device_model' () external → string
+answer 'apple:macos/power/source' () external → string
 
 @ public
 fn home_dir() → string {
@@ -27,6 +29,11 @@ fn now_secs() → int {
 }
 
 @ public
+fn now_ms() → int {
+    return call 'apple:os/now_ms' ⊥ 0
+}
+
+@ public
 fn log(string message) → void {
     call 'apple:os/log' (message) ⊥ pass
 }
@@ -39,4 +46,9 @@ fn platform() → string {
 @ public
 fn device_model() → string {
     return call 'apple:os/device_model' ⊥ "unknown"
+}
+
+@ public
+fn power_source() → string {
+    return call 'apple:macos/power/source' ⊥ "unknown"
 }

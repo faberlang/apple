@@ -45,6 +45,14 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleOS.nowSecs()
     }
 
+    open func apple_os_now_ms() throws -> Int {
+        FaberAppleOS.nowMs()
+    }
+
+    open func apple_macos_power_source() throws -> String {
+        FaberAppleOS.powerSource()
+    }
+
     open func apple_os_log(_ message: String) throws {
         FaberAppleOS.log(message, subsystem: logSubsystem, category: logCategory)
     }
@@ -83,6 +91,26 @@ open class FaberAppleHost: @unchecked Sendable {
 
     open func apple_fs_caches_dir() throws -> String {
         FaberAppleFS.cachesDir()
+    }
+
+    open func apple_fs_app_support_dir() throws -> String {
+        FaberAppleFS.appSupportDir()
+    }
+
+    open func apple_fs_list_dir(_ path: String) throws -> String {
+        FaberAppleFS.listDir(path)
+    }
+
+    open func apple_fs_is_dir(_ path: String) throws -> Bool {
+        FaberAppleFS.isDir(path)
+    }
+
+    open func apple_fs_mkdir_all(_ path: String) throws -> Bool {
+        FaberAppleFS.mkdirAll(path)
+    }
+
+    open func apple_fs_remove(_ path: String) throws -> Bool {
+        FaberAppleFS.remove(path)
     }
 
     // MARK: - apple:defaults/*
@@ -646,6 +674,10 @@ open class FaberAppleHost: @unchecked Sendable {
             return try apple_os_env(key)
         case "apple:os/now_secs":
             return try apple_os_now_secs()
+        case "apple:os/now_ms":
+            return try apple_os_now_ms()
+        case "apple:macos/power/source":
+            return try apple_macos_power_source()
         case "apple:os/log":
             let msg: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             try apple_os_log(msg)
@@ -667,6 +699,20 @@ open class FaberAppleHost: @unchecked Sendable {
             return try apple_fs_documents_dir()
         case "apple:fs/caches_dir":
             return try apple_fs_caches_dir()
+        case "apple:fs/app_support_dir":
+            return try apple_fs_app_support_dir()
+        case "apple:fs/list_dir":
+            let path: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_fs_list_dir(path)
+        case "apple:fs/is_dir":
+            let path: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_fs_is_dir(path)
+        case "apple:fs/mkdir_all":
+            let path: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_fs_mkdir_all(path)
+        case "apple:fs/remove":
+            let path: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_fs_remove(path)
         case "apple:defaults/get_string":
             let key: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_defaults_get_string(key)
