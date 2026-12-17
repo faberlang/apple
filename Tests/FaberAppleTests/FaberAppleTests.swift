@@ -3,6 +3,70 @@ import XCTest
 import FaberApple
 import FaberRuntime
 
+private final class StubHTTPURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handler: Handler?
+    private nonisolated(unsafe) static var delayMs: Int = 0
+
+    static func configure(delayMs: Int = 0, handler: Handler?) {
+        lock.lock()
+        self.delayMs = delayMs
+        self.handler = handler
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private let cancelledLock = NSLock()
+    private var isStopped = false
+
+    override func startLoading() {
+        Self.lock.lock()
+        let currentHandler = Self.handler
+        let currentDelay = Self.delayMs
+        Self.lock.unlock()
+
+        let work = { [self] in
+            self.cancelledLock.lock()
+            let stopped = self.isStopped
+            self.cancelledLock.unlock()
+            if stopped { return }
+
+            guard let currentHandler else {
+                self.client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            do {
+                let (response, data) = try currentHandler(self.request)
+                self.cancelledLock.lock()
+                let stoppedAfter = self.isStopped
+                self.cancelledLock.unlock()
+                if stoppedAfter { return }
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocol(self, didLoad: data)
+                self.client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                self.client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+
+        if currentDelay > 0 {
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(currentDelay), execute: work)
+        } else {
+            DispatchQueue.global().async(execute: work)
+        }
+    }
+
+    override func stopLoading() {
+        cancelledLock.lock()
+        isStopped = true
+        cancelledLock.unlock()
+    }
+}
+
 final class FaberAppleTests: XCTestCase {
     private var suiteName: String!
 
@@ -14,6 +78,9 @@ final class FaberAppleTests: XCTestCase {
     }
 
     override func tearDown() {
+        FaberAppleHTTP.cancelAll()
+        FaberAppleHTTP.setSession(nil)
+        StubHTTPURLProtocol.configure(delayMs: 0, handler: nil)
         FaberAppleEvents.removeAllUIInvalidationObservers()
         if let suiteName {
             UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
@@ -383,5 +450,158 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertEqual(quoted, "\"hi \\\"faber\\\" \\\\\\n\\t\\u0007https://a/b — 🚀\"")
         let decoded = try JSONDecoder().decode(String.self, from: Data(quoted.utf8))
         XCTAssertEqual(decoded, "hi \"faber\" \\\n\t\u{0007}https://a/b — 🚀")
+    }
+
+    func testHTTPHeaderParsingAndResponseEncoding() throws {
+        XCTAssertEqual(FaberAppleHTTP.parseHeadersJSON(""), [:])
+        XCTAssertEqual(
+            FaberAppleHTTP.parseHeadersJSON(#"{"Authorization":"Bearer tok","X-Retry":2,"X-Flag":true}"#),
+            ["Authorization": "Bearer tok", "X-Retry": "2", "X-Flag": "true"]
+        )
+        XCTAssertNil(FaberAppleHTTP.parseHeadersJSON("not-json"))
+        XCTAssertNil(FaberAppleHTTP.parseHeadersJSON("[1,2]"))
+
+        let encoded = FaberAppleHTTP.encodeResponse(
+            FaberAppleHTTPResponse(
+                id: "req_1",
+                ok: true,
+                status: 201,
+                headers: ["content-type": "application/json"],
+                body: "{\"created\":true}",
+                error: ""
+            )
+        )
+        let decoded = try JSONDecoder().decode(FaberAppleHTTPResponse.self, from: Data(encoded.utf8))
+        XCTAssertEqual(decoded.id, "req_1")
+        XCTAssertTrue(decoded.ok)
+        XCTAssertEqual(decoded.status, 201)
+        XCTAssertEqual(decoded.headers["content-type"], "application/json")
+        XCTAssertEqual(decoded.body, "{\"created\":true}")
+    }
+
+    func testHTTPRequestSuccessErrorAndCancellationViaSermo() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubHTTPURLProtocol.self]
+        let stubSession = URLSession(configuration: config)
+        FaberAppleHTTP.setSession(stubSession)
+
+        // Invalid inputs fail fast synchronously.
+        XCTAssertFalse(try FaberSermo.open(
+            "@faberlang/apple:http/request",
+            opener: ["", "GET", "https://example.test/ok", "", "", "5000", "@test/http:done"]
+        ).readBool())
+        XCTAssertFalse(try FaberSermo.open(
+            "@faberlang/apple:http/request",
+            opener: ["bad_url", "GET", "ftp://example.test/ok", "", "", "5000", "@test/http:done"]
+        ).readBool())
+        XCTAssertFalse(try FaberSermo.open(
+            "@faberlang/apple:http/request",
+            opener: ["bad_hdr", "GET", "https://example.test/ok", "{invalid", "", "5000", "@test/http:done"]
+        ).readBool())
+
+        // 1. Successful POST request with headers and body.
+        final class CaptureBox: @unchecked Sendable {
+            var method: String?
+            var authHeader: String?
+            var payloads: [String] = []
+        }
+        let box = CaptureBox()
+        let okExp = expectation(description: "HTTP 200 callback dispatched on MainActor")
+
+        StubHTTPURLProtocol.configure { request in
+            box.method = request.httpMethod
+            box.authHeader = request.value(forHTTPHeaderField: "Authorization")
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "X-Trace": "abc"]
+            )!
+            return (resp, Data("{\"status\":\"ok\"}".utf8))
+        }
+
+        FaberSermo.registerRoute("@test/http:ok") { opener in
+            XCTAssertTrue(Thread.isMainThread)
+            box.payloads.append((opener as? String) ?? "")
+            okExp.fulfill()
+            return nil
+        }
+
+        let started = try FaberSermo.open(
+            "@faberlang/apple:http/request",
+            opener: [
+                "req_ok",
+                "POST",
+                "https://example.test/v1/ping",
+                #"{"Authorization":"Bearer secret"}"#,
+                #"{"hello":"world"}"#,
+                "5000",
+                "@test/http:ok",
+            ]
+        ).readBool()
+        XCTAssertTrue(started)
+        wait(for: [okExp], timeout: 2.0)
+
+        XCTAssertEqual(box.method, "POST")
+        XCTAssertEqual(box.authHeader, "Bearer secret")
+        let decodedOk = try JSONDecoder().decode(
+            FaberAppleHTTPResponse.self,
+            from: Data(box.payloads[0].utf8)
+        )
+        XCTAssertEqual(decodedOk.id, "req_ok")
+        XCTAssertTrue(decodedOk.ok)
+        XCTAssertEqual(decodedOk.status, 200)
+        XCTAssertEqual(decodedOk.headers["x-trace"], "abc")
+        XCTAssertEqual(decodedOk.body, "{\"status\":\"ok\"}")
+        XCTAssertEqual(decodedOk.error, "")
+
+        // 2. Transport error produces ok=false with error text.
+        let errExp = expectation(description: "HTTP error callback")
+        var errPayload = ""
+        StubHTTPURLProtocol.configure { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+        FaberSermo.registerRoute("@test/http:err") { opener in
+            errPayload = (opener as? String) ?? ""
+            errExp.fulfill()
+            return nil
+        }
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:http/request",
+            opener: ["req_err", "GET", "https://example.test/fail", "", "", "5000", "@test/http:err"]
+        ).readBool())
+        wait(for: [errExp], timeout: 2.0)
+        let decodedErr = try JSONDecoder().decode(FaberAppleHTTPResponse.self, from: Data(errPayload.utf8))
+        XCTAssertEqual(decodedErr.id, "req_err")
+        XCTAssertFalse(decodedErr.ok)
+        XCTAssertEqual(decodedErr.status, 0)
+        XCTAssertFalse(decodedErr.error.isEmpty)
+
+        // 3. Cancellation of an in-flight request.
+        let cancelExp = expectation(description: "HTTP cancel callback")
+        var cancelPayload = ""
+        StubHTTPURLProtocol.configure(delayMs: 1_500) { request in
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        FaberSermo.registerRoute("@test/http:cancel") { opener in
+            cancelPayload = (opener as? String) ?? ""
+            cancelExp.fulfill()
+            return nil
+        }
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:http/request",
+            opener: ["req_slow", "GET", "https://example.test/slow", "", "", "5000", "@test/http:cancel"]
+        ).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:http/cancel", opener: "req_slow").readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:http/cancel", opener: "req_slow").readBool())
+        wait(for: [cancelExp], timeout: 2.0)
+        let decodedCancel = try JSONDecoder().decode(FaberAppleHTTPResponse.self, from: Data(cancelPayload.utf8))
+        XCTAssertEqual(decodedCancel.id, "req_slow")
+        XCTAssertFalse(decodedCancel.ok)
+        XCTAssertEqual(decodedCancel.error, "cancelled")
     }
 }

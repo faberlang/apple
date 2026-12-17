@@ -1,0 +1,35 @@
++++ toml
+locale = "en"
+
++++ faber
+# Asynchronous HTTP client (`apple:http/*`) backed by URLSession,
+# implemented by `FaberAppleHost` / `FaberAppleHTTP`.
+
+answer 'apple:http/request' (list<string> args) external → bool
+answer 'apple:http/cancel' (string id) external → bool
+
+@ public
+fn request(
+    string id,
+    string method,
+    string url,
+    string headers_json,
+    string body,
+    int timeout_ms,
+    string callback_route
+) → bool {
+    return call 'apple:http/request' ([
+        id,
+        method,
+        url,
+        headers_json,
+        body,
+        "§"(timeout_ms),
+        callback_route
+    ]) ⊥ false
+}
+
+@ public
+fn cancel(string id) → bool {
+    return call 'apple:http/cancel' (id) ⊥ false
+}
