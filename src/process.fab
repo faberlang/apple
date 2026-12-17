@@ -1,0 +1,61 @@
++++ toml
+locale = "en"
+
++++ faber
+# Managed macOS child process groups (`apple:macos/process/*`),
+# implemented by `FaberAppleHost` / `FaberAppleProcess`.
+
+answer 'apple:macos/process/spawn' (list<string> args) external → bool
+answer 'apple:macos/process/write_stdin' (list<string> args) external → bool
+answer 'apple:macos/process/close_stdin' (string id) external → bool
+answer 'apple:macos/process/signal' (list<string> args) external → bool
+answer 'apple:macos/process/is_running' (string id) external → bool
+answer 'apple:macos/process/list' () external → string
+
+@ public
+fn spawn(
+    string id,
+    string executable,
+    string args_json,
+    string cwd,
+    string env_json,
+    string stdout_route,
+    string stderr_route,
+    string exit_route
+) → bool {
+    return call 'apple:macos/process/spawn' ([
+        id,
+        executable,
+        args_json,
+        cwd,
+        env_json,
+        stdout_route,
+        stderr_route,
+        exit_route
+    ]) ⊥ false
+}
+
+@ public
+fn write_stdin(string id, string text) → bool {
+    return call 'apple:macos/process/write_stdin' ([id, text]) ⊥ false
+}
+
+@ public
+fn close_stdin(string id) → bool {
+    return call 'apple:macos/process/close_stdin' (id) ⊥ false
+}
+
+@ public
+fn signal(string id, string signal_name) → bool {
+    return call 'apple:macos/process/signal' ([id, signal_name]) ⊥ false
+}
+
+@ public
+fn is_running(string id) → bool {
+    return call 'apple:macos/process/is_running' (id) ⊥ false
+}
+
+@ public
+fn list_json() → string {
+    return call 'apple:macos/process/list' ⊥ "[]"
+}

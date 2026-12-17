@@ -282,6 +282,7 @@ public enum FaberAppleApp {
     /// Terminate the application cleanly (invoking `terminateRoute` if configured).
     public static func quit() {
         timerRegistry.stopAll()
+        FaberAppleProcess.terminateAll()
         #if os(macOS)
         FaberAppleMain.async {
             NSApplication.shared.terminate(nil)

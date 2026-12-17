@@ -78,6 +78,7 @@ final class FaberAppleTests: XCTestCase {
     }
 
     override func tearDown() {
+        FaberAppleProcess.terminateAll()
         FaberAppleWebSocket.closeAll()
         FaberAppleHTTP.cancelAll()
         FaberAppleHTTP.setSession(nil)
@@ -673,5 +674,198 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertEqual(closedEvent.state, "closed")
         XCTAssertEqual(closedEvent.code, 1000)
         XCTAssertEqual(closedEvent.detail, "client shutdown")
+    }
+
+    func testProcessSpawnStreamingStdinAndGroupTermination() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        XCTAssertEqual(FaberAppleProcess.parseArgsJSON(""), [])
+        XCTAssertEqual(FaberAppleProcess.parseArgsJSON(#"["-c","echo hi"]"#), ["-c", "echo hi"])
+        XCTAssertNil(FaberAppleProcess.parseArgsJSON("not-json"))
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:macos/process/list").readText(), "[]")
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/process/is_running", opener: "nope").readBool())
+
+        #if os(macOS)
+        // 1. Short-lived /bin/echo streaming stdout + exit code 0.
+        final class EchoBox: @unchecked Sendable {
+            var lines: [String] = []
+            var exitPayload = ""
+        }
+        let echoBox = EchoBox()
+        let echoExit = expectation(description: "echo exits")
+
+        FaberSermo.registerRoute("@test/proc:echo_out") { opener in
+            XCTAssertTrue(Thread.isMainThread)
+            echoBox.lines.append((opener as? String) ?? "")
+            return nil
+        }
+        FaberSermo.registerRoute("@test/proc:echo_exit") { opener in
+            XCTAssertTrue(Thread.isMainThread)
+            echoBox.exitPayload = (opener as? String) ?? ""
+            echoExit.fulfill()
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:macos/process/spawn",
+            opener: [
+                "echo1",
+                "/bin/echo",
+                #"["salve process"]"#,
+                "",
+                "",
+                "@test/proc:echo_out",
+                "",
+                "@test/proc:echo_exit",
+            ]
+        ).readBool())
+
+        wait(for: [echoExit], timeout: 3.0)
+        XCTAssertEqual(echoBox.lines.count, 1)
+        let lineEvent = try JSONDecoder().decode(
+            FaberAppleProcessLineEvent.self,
+            from: Data(echoBox.lines[0].utf8)
+        )
+        XCTAssertEqual(lineEvent, FaberAppleProcessLineEvent(id: "echo1", line: "salve process"))
+        let exitEvent = try JSONDecoder().decode(
+            FaberAppleProcessExitEvent.self,
+            from: Data(echoBox.exitPayload.utf8)
+        )
+        XCTAssertEqual(exitEvent, FaberAppleProcessExitEvent(id: "echo1", code: 0, reason: "exit"))
+
+        // 2. /bin/cat with write_stdin + close_stdin.
+        let catBox = EchoBox()
+        let catExit = expectation(description: "cat exits after close_stdin")
+        FaberSermo.registerRoute("@test/proc:cat_out") { opener in
+            catBox.lines.append((opener as? String) ?? "")
+            return nil
+        }
+        FaberSermo.registerRoute("@test/proc:cat_exit") { opener in
+            catBox.exitPayload = (opener as? String) ?? ""
+            catExit.fulfill()
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:macos/process/spawn",
+            opener: ["cat1", "/bin/cat", "[]", "", "", "@test/proc:cat_out", "", "@test/proc:cat_exit"]
+        ).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:macos/process/is_running", opener: "cat1").readBool())
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:macos/process/write_stdin",
+            opener: ["cat1", "line one\nline two\n"]
+        ).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:macos/process/close_stdin", opener: "cat1").readBool())
+
+        wait(for: [catExit], timeout: 3.0)
+        let catLines = try catBox.lines.map {
+            try JSONDecoder().decode(FaberAppleProcessLineEvent.self, from: Data($0.utf8)).line
+        }
+        XCTAssertEqual(catLines, ["line one", "line two"])
+        let catExitEvent = try JSONDecoder().decode(
+            FaberAppleProcessExitEvent.self,
+            from: Data(catBox.exitPayload.utf8)
+        )
+        XCTAssertEqual(catExitEvent, FaberAppleProcessExitEvent(id: "cat1", code: 0, reason: "exit"))
+
+        // 3. Stderr streaming + non-zero exit code.
+        let errBox = EchoBox()
+        let errExit = expectation(description: "stderr process exits")
+        FaberSermo.registerRoute("@test/proc:err_stream") { opener in
+            errBox.lines.append((opener as? String) ?? "")
+            return nil
+        }
+        FaberSermo.registerRoute("@test/proc:err_exit") { opener in
+            errBox.exitPayload = (opener as? String) ?? ""
+            errExit.fulfill()
+            return nil
+        }
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:macos/process/spawn",
+            opener: [
+                "err1",
+                "/bin/sh",
+                #"["-c","echo boom >&2; exit 7"]"#,
+                "",
+                "",
+                "",
+                "@test/proc:err_stream",
+                "@test/proc:err_exit",
+            ]
+        ).readBool())
+        wait(for: [errExit], timeout: 3.0)
+        XCTAssertEqual(errBox.lines.count, 1)
+        let errLine = try JSONDecoder().decode(FaberAppleProcessLineEvent.self, from: Data(errBox.lines[0].utf8))
+        XCTAssertEqual(errLine.line, "boom")
+        let errExitEvent = try JSONDecoder().decode(FaberAppleProcessExitEvent.self, from: Data(errBox.exitPayload.utf8))
+        XCTAssertEqual(errExitEvent, FaberAppleProcessExitEvent(id: "err1", code: 7, reason: "exit"))
+
+        // 4. Process-group termination kills both the child and its spawned sub-child.
+        final class ChildPidBox: @unchecked Sendable {
+            var childPid: Int32 = 0
+            var exitPayload = ""
+        }
+        let pidBox = ChildPidBox()
+        let pidReady = expectation(description: "sub-child pid reported")
+        let grpExit = expectation(description: "process group exits on SIGTERM")
+
+        FaberSermo.registerRoute("@test/proc:grp_out") { opener in
+            guard let raw = opener as? String,
+                  let ev = try? JSONDecoder().decode(FaberAppleProcessLineEvent.self, from: Data(raw.utf8)),
+                  let parsed = Int32(ev.line.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  pidBox.childPid == 0
+            else { return nil }
+            pidBox.childPid = parsed
+            pidReady.fulfill()
+            return nil
+        }
+        FaberSermo.registerRoute("@test/proc:grp_exit") { opener in
+            pidBox.exitPayload = (opener as? String) ?? ""
+            grpExit.fulfill()
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:macos/process/spawn",
+            opener: [
+                "grp1",
+                "/bin/sh",
+                #"["-c","/bin/sleep 30 & echo $!; wait"]"#,
+                "",
+                "",
+                "@test/proc:grp_out",
+                "",
+                "@test/proc:grp_exit",
+            ]
+        ).readBool())
+
+        wait(for: [pidReady], timeout: 3.0)
+        XCTAssertGreaterThan(pidBox.childPid, 0)
+
+        let listed = try FaberSermo.open("@faberlang/apple:macos/process/list").readText()
+        let decodedList = try JSONDecoder().decode([FaberAppleProcessInfo].self, from: Data(listed.utf8))
+        XCTAssertTrue(decodedList.contains(where: { $0.id == "grp1" && $0.pid > 0 }))
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:macos/process/signal",
+            opener: ["grp1", "TERM"]
+        ).readBool())
+
+        wait(for: [grpExit], timeout: 3.0)
+        let grpExitEvent = try JSONDecoder().decode(
+            FaberAppleProcessExitEvent.self,
+            from: Data(pidBox.exitPayload.utf8)
+        )
+        XCTAssertEqual(grpExitEvent.id, "grp1")
+        XCTAssertEqual(grpExitEvent.reason, "signal")
+
+        // Verify the sub-child was also terminated by the process-group signal (no orphan).
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline && Darwin.kill(pidBox.childPid, 0) == 0 {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertNotEqual(Darwin.kill(pidBox.childPid, 0), 0)
+        #endif
     }
 }
