@@ -568,6 +568,59 @@ open class FaberAppleHost: @unchecked Sendable {
         return FaberAppleWindows.focusWindow(pid: pid, windowIndex: windowIndex)
     }
 
+    // MARK: - apple:macos/process/*
+
+    open func apple_macos_process_spawn(_ args: [String]) throws -> Bool {
+        guard args.count >= 8 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/process/spawn expects [id, executable, argsJson, cwd, envJson, stdoutRoute, stderrRoute, exitRoute]"
+            )
+        }
+        return FaberAppleProcess.spawn(
+            id: args[0],
+            executable: args[1],
+            argsJSON: args[2],
+            cwd: args[3],
+            envJSON: args[4],
+            stdoutRoute: args[5],
+            stderrRoute: args[6],
+            exitRoute: args[7]
+        )
+    }
+
+    open func apple_macos_process_write_stdin(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/process/write_stdin expects [id, text]"
+            )
+        }
+        return FaberAppleProcess.writeStdin(id: args[0], text: args[1])
+    }
+
+    open func apple_macos_process_close_stdin(_ id: String) throws -> Bool {
+        FaberAppleProcess.closeStdin(id: id)
+    }
+
+    open func apple_macos_process_signal(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:macos/process/signal expects [id, signalName]"
+            )
+        }
+        return FaberAppleProcess.signal(id: args[0], signalName: args[1])
+    }
+
+    open func apple_macos_process_is_running(_ id: String) throws -> Bool {
+        FaberAppleProcess.isRunning(id: id)
+    }
+
+    open func apple_macos_process_list() throws -> String {
+        FaberAppleProcess.listJSON()
+    }
+
     // MARK: - Dynamic FaberSermo Dispatch
 
     /// Install this host directly onto `FaberSermo` for dynamic route dispatch.
@@ -794,6 +847,23 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:macos/windows/focus":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_macos_windows_focus(args)
+        case "apple:macos/process/spawn":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_process_spawn(args)
+        case "apple:macos/process/write_stdin":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_process_write_stdin(args)
+        case "apple:macos/process/close_stdin":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_process_close_stdin(id)
+        case "apple:macos/process/signal":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_macos_process_signal(args)
+        case "apple:macos/process/is_running":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_macos_process_is_running(id)
+        case "apple:macos/process/list":
+            return try apple_macos_process_list()
         default:
             throw FaberSermoFault(kind: "unavailable", message: "unsupported ad route: \(route)")
         }
