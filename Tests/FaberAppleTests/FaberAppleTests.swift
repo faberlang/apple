@@ -9,10 +9,12 @@ final class FaberAppleTests: XCTestCase {
     override func setUp() {
         super.setUp()
         FaberSermo.reset()
+        FaberAppleEvents.removeAllUIInvalidationObservers()
         suiteName = "org.faberlang.apple.tests.\(UUID().uuidString)"
     }
 
     override func tearDown() {
+        FaberAppleEvents.removeAllUIInvalidationObservers()
         if let suiteName {
             UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
         }
@@ -242,5 +244,71 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/window/is_visible", opener: "missing").readBool())
         XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/window/hide", opener: "missing").readBool())
         XCTAssertFalse(try FaberSermo.open("@faberlang/apple:macos/window/close", opener: "missing").readBool())
+    }
+
+    func testBackgroundDispatchSerializesOnMainActorAndNotifiesUI() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let callbackDone = expectation(description: "background dispatch runs on main thread")
+        let primaryNotified = expectation(description: "onUIInvalidated fires on main thread")
+        let tokenNotified = expectation(description: "token observer fires on main thread")
+
+        final class StateBox: @unchecked Sendable {
+            var callbackOnMain = false
+            var receivedPayload = ""
+            var primaryOnMain = false
+            var primaryTopic = ""
+            var tokenTopics: [String] = []
+            var tokenOnMain = false
+            var inlineCount = 0
+        }
+        let box = StateBox()
+
+        FaberAppleEvents.onUIInvalidated = { topic in
+            box.primaryOnMain = Thread.isMainThread
+            box.primaryTopic = topic
+            primaryNotified.fulfill()
+        }
+        let token = FaberAppleEvents.addUIInvalidationObserver { topic in
+            box.tokenOnMain = Thread.isMainThread
+            box.tokenTopics.append(topic)
+            if box.tokenTopics.count == 1 {
+                tokenNotified.fulfill()
+            }
+        }
+
+        FaberSermo.registerRoute("@test/app:bg_update") { opener in
+            box.callbackOnMain = Thread.isMainThread
+            box.receivedPayload = (opener as? String) ?? ""
+            try FaberSermo.open("@faberlang/apple:app/notify_ui", opener: "jobs").readVoid()
+            callbackDone.fulfill()
+            return nil
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            FaberAppleEvents.dispatch(route: "@test/app:bg_update", payload: "synced")
+        }
+
+        wait(for: [callbackDone, primaryNotified, tokenNotified], timeout: 2.0)
+        XCTAssertTrue(box.callbackOnMain)
+        XCTAssertEqual(box.receivedPayload, "synced")
+        XCTAssertTrue(box.primaryOnMain)
+        XCTAssertEqual(box.primaryTopic, "jobs")
+        XCTAssertTrue(box.tokenOnMain)
+        XCTAssertEqual(box.tokenTopics, ["jobs"])
+
+        // Removing the token observer stops further callbacks, and main-thread dispatch runs inline.
+        FaberAppleEvents.removeUIInvalidationObserver(token)
+        FaberSermo.registerRoute("@test/app:inline_tick") { _ in
+            box.inlineCount += 1
+            return nil
+        }
+        FaberAppleEvents.dispatch(route: "@test/app:inline_tick", payload: "")
+        XCTAssertEqual(box.inlineCount, 1)
+
+        FaberAppleEvents.onUIInvalidated = nil
+        try FaberSermo.open("@faberlang/apple:app/notify_ui", opener: "ignored").readVoid()
+        XCTAssertEqual(box.tokenTopics, ["jobs"])
     }
 }

@@ -27,9 +27,101 @@ enum FaberAppleMain {
     }
 }
 
+/// Thread-safe registry of SwiftUI/host UI-invalidation observers.
+final class FaberAppleUIInvalidationRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var primary: FaberAppleEvents.UIInvalidationObserver?
+    private var listeners: [UUID: FaberAppleEvents.UIInvalidationObserver] = [:]
+
+    func getPrimary() -> FaberAppleEvents.UIInvalidationObserver? {
+        lock.lock()
+        defer { lock.unlock() }
+        return primary
+    }
+
+    func setPrimary(_ observer: FaberAppleEvents.UIInvalidationObserver?) {
+        lock.lock()
+        defer { lock.unlock() }
+        primary = observer
+    }
+
+    func add(_ observer: @escaping FaberAppleEvents.UIInvalidationObserver) -> UUID {
+        let token = UUID()
+        lock.lock()
+        listeners[token] = observer
+        lock.unlock()
+        return token
+    }
+
+    func remove(_ token: UUID) {
+        lock.lock()
+        listeners.removeValue(forKey: token)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        primary = nil
+        listeners.removeAll()
+        lock.unlock()
+    }
+
+    func snapshot() -> [FaberAppleEvents.UIInvalidationObserver] {
+        lock.lock()
+        defer { lock.unlock() }
+        var result: [FaberAppleEvents.UIInvalidationObserver] = []
+        if let primary {
+            result.append(primary)
+        }
+        result.append(contentsOf: listeners.values)
+        return result
+    }
+}
+
 /// Shared Host -> Faber event dispatcher matching `faberlang/cloudflare`'s callback-route pattern.
+///
+/// All Host -> Faber callbacks and UI invalidations are serialized on `@MainActor` (executed
+/// inline if already on the main thread, or hopped via `DispatchQueue.main.async` from background
+/// queues) so shared Faber state and SwiftUI views never race.
 public enum FaberAppleEvents {
-    /// Invoke a Faber `answer` route with a string payload, logging any uncaught fault.
+    public typealias UIInvalidationObserver = @MainActor @Sendable (String) -> Void
+
+    private static let uiRegistry = FaberAppleUIInvalidationRegistry()
+
+    /// Optional single-observer convenience hook invoked on `@MainActor` when Faber calls `apple:app/notify_ui`.
+    public static var onUIInvalidated: UIInvalidationObserver? {
+        get { uiRegistry.getPrimary() }
+        set { uiRegistry.setPrimary(newValue) }
+    }
+
+    /// Register a token-backed UI invalidation observer invoked on `@MainActor` for `apple:app/notify_ui`.
+    @discardableResult
+    public static func addUIInvalidationObserver(_ observer: @escaping UIInvalidationObserver) -> UUID {
+        uiRegistry.add(observer)
+    }
+
+    /// Unregister a previously registered UI invalidation observer token.
+    public static func removeUIInvalidationObserver(_ token: UUID) {
+        uiRegistry.remove(token)
+    }
+
+    /// Clear `onUIInvalidated` and all registered UI invalidation observers (useful in tests).
+    public static func removeAllUIInvalidationObservers() {
+        uiRegistry.removeAll()
+    }
+
+    /// Notify registered SwiftUI/host observers on `@MainActor` that state under `topic` changed.
+    public static func notifyUI(topic: String = "") {
+        let observers = uiRegistry.snapshot()
+        guard !observers.isEmpty else { return }
+        FaberAppleMain.async {
+            for observer in observers {
+                observer(topic)
+            }
+        }
+    }
+
+    /// Invoke a Faber `answer` route serially on `@MainActor` with a string payload, logging any uncaught fault.
     public static func dispatch(
         route: String,
         payload: String = "",
@@ -38,14 +130,16 @@ public enum FaberAppleEvents {
     ) {
         let trimmed = route.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        do {
-            _ = try FaberSermo.answer(trimmed, opener: payload)
-        } catch {
-            FaberAppleOS.log(
-                "callback route '\(trimmed)' failed: \(error)",
-                subsystem: logSubsystem,
-                category: logCategory
-            )
+        FaberAppleMain.async {
+            do {
+                _ = try FaberSermo.answer(trimmed, opener: payload)
+            } catch {
+                FaberAppleOS.log(
+                    "callback route '\(trimmed)' failed: \(error)",
+                    subsystem: logSubsystem,
+                    category: logCategory
+                )
+            }
         }
     }
 }
@@ -218,6 +312,11 @@ public enum FaberAppleApp {
     /// Stop all active timers (useful in tests or shutdown hooks).
     public static func stopAllTimers() {
         timerRegistry.stopAll()
+    }
+
+    /// Signal SwiftUI/host observers on `@MainActor` that observable Faber state under `topic` changed.
+    public static func notifyUI(topic: String = "") {
+        FaberAppleEvents.notifyUI(topic: topic)
     }
 
     /// Query Launch at Login registration status via `SMAppService.mainApp`.

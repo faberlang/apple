@@ -11,7 +11,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
   - `apple:url/open`: system URL opening (macOS `NSWorkspace` / iOS, tvOS, visionOS `UIApplication`)
-  - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), and Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`)
+  - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`), and SwiftUI state invalidation (`notify_ui`)
   - `apple:notify/*`: `UNUserNotificationCenter` authorization, local notification posting with click callbacks, and removal (`request_auth`, `is_allowed`, `post`, `remove`)
   - `apple:macos/menubar/*`: `NSStatusItem` button (`set_button`), declarative JSON `NSMenu` with click/open callbacks (`set_menu`), and `remove`
   - `apple:macos/window/*`: native `NSWindow` / floating utility & HUD `NSPanel` with `WKWebView` (JS→Faber `window.webkit.messageHandlers.faber.postMessage`) or native text mode (`open`, `set_content`, `set_title`, `set_frame`, `show`, `hide`, `close`, `is_visible`)
@@ -22,7 +22,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
 
 ## Bidirectional Events (Host → Faber Callbacks)
 
-Following the same callback-route convention as `faberlang/cloudflare`, asynchronous and UI host routes accept a Faber `answer` route name (e.g. `"@owner/app:hotkey"`, `"@owner/app:menu_action"`, `"@owner/app:timer"`). When an event fires—app launch/termination, timer tick, menu item click, window close/WebView message, notification click, or global hotkey—`FaberAppleEvents.dispatch` delivers the string payload back into Faber via `FaberSermo.answer(route, opener: payload)`.
+Following the same callback-route convention as `faberlang/cloudflare`, asynchronous and UI host routes accept a Faber `answer` route name (e.g. `"@owner/app:hotkey"`, `"@owner/app:menu_action"`, `"@owner/app:timer"`). When an event fires—app launch/termination, timer tick, menu item click, window close/WebView message, notification click, or global hotkey—`FaberAppleEvents.dispatch` serializes delivery onto `@MainActor` (inline when already on the main thread) and invokes `FaberSermo.answer(route, opener: payload)`. After mutating shared state, Faber can call `apple:app/notify_ui` with a topic string to trigger SwiftUI observers registered via `FaberAppleEvents.onUIInvalidated` or `FaberAppleEvents.addUIInvalidationObserver`.
 
 For turnkey macOS menubar or background utility apps without SwiftUI boilerplate, `FaberAppleApp.run(...)` starts `NSApplication`, applies the activation policy, invokes your launch route, and keeps the app running:
 

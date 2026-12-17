@@ -13,6 +13,7 @@ answer 'apple:app/start_timer' (list<string> args) external → void
 answer 'apple:app/stop_timer' (string name) external → void
 answer 'apple:app/launch_at_login_status' () external → string
 answer 'apple:app/set_launch_at_login' (bool enabled) external → bool
+answer 'apple:app/notify_ui' (string topic) external → void
 
 @ public
 fn run(string policy, string launch_route, string terminate_route) → void {
@@ -53,4 +54,9 @@ fn launch_at_login_status() → string {
 @ public
 fn set_launch_at_login(bool enabled) → bool {
     return call 'apple:app/set_launch_at_login' (enabled) ⊥ false
+}
+
+@ public
+fn notify_ui(string topic) → void {
+    call 'apple:app/notify_ui' (topic) ⊥ pass
 }
