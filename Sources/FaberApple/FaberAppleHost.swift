@@ -163,6 +163,48 @@ open class FaberAppleHost: @unchecked Sendable {
         defaults.remove(key)
     }
 
+    // MARK: - apple:keychain/*
+
+    open func apple_keychain_get(_ args: [String]) throws -> String {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:keychain/get expects [service, account]"
+            )
+        }
+        return FaberAppleKeychain.get(service: args[0], account: args[1])
+    }
+
+    open func apple_keychain_set(_ args: [String]) throws -> Bool {
+        guard args.count >= 3 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:keychain/set expects [service, account, secret]"
+            )
+        }
+        return FaberAppleKeychain.set(service: args[0], account: args[1], secret: args[2])
+    }
+
+    open func apple_keychain_delete(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:keychain/delete expects [service, account]"
+            )
+        }
+        return FaberAppleKeychain.delete(service: args[0], account: args[1])
+    }
+
+    open func apple_keychain_exists(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:keychain/exists expects [service, account]"
+            )
+        }
+        return FaberAppleKeychain.exists(service: args[0], account: args[1])
+    }
+
     // MARK: - apple:clipboard/*
 
     open func apple_clipboard_get_text() throws -> String {
@@ -738,6 +780,18 @@ open class FaberAppleHost: @unchecked Sendable {
             let key: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             try apple_defaults_remove(key)
             return nil
+        case "apple:keychain/get":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_keychain_get(args)
+        case "apple:keychain/set":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_keychain_set(args)
+        case "apple:keychain/delete":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_keychain_delete(args)
+        case "apple:keychain/exists":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_keychain_exists(args)
         case "apple:clipboard/get_text":
             return try apple_clipboard_get_text()
         case "apple:clipboard/set_text":

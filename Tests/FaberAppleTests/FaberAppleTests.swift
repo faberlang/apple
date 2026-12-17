@@ -915,4 +915,57 @@ final class FaberAppleTests: XCTestCase {
         let validPower: Set<String> = ["ac", "battery", "unknown"]
         XCTAssertTrue(validPower.contains(power), "unexpected power source: \(power)")
     }
+
+    func testKeychainQueryValidationAndRoundTrip() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        // Query validation rejects empty service/account.
+        XCTAssertNil(FaberAppleKeychain.baseQuery(service: "", account: "acct"))
+        XCTAssertNil(FaberAppleKeychain.baseQuery(service: "svc", account: "   "))
+        let query = FaberAppleKeychain.baseQuery(service: "org.faberlang.test", account: "token")
+        XCTAssertNotNil(query)
+
+        // Validation and missing-key behavior through Sermo routes.
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:keychain/set", opener: ["", "acct", "val"]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:keychain/exists", opener: ["", "acct"]).readBool())
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:keychain/get", opener: ["", "acct"]).readText(), "")
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:keychain/delete", opener: ["", "acct"]).readBool())
+
+        let service = "org.faberlang.apple.tests.\(UUID().uuidString)"
+        let account = "api-token"
+        defer { _ = FaberAppleKeychain.delete(service: service, account: account) }
+
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:keychain/exists", opener: [service, account]).readBool())
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:keychain/get", opener: [service, account]).readText(), "")
+
+        // Attempt live Keychain round-trip; skip gracefully in unsigned/headless CI without Keychain access.
+        let stored = try FaberSermo.open(
+            "@faberlang/apple:keychain/set",
+            opener: [service, account, "initial-secret"]
+        ).readBool()
+        guard stored else {
+            throw XCTSkip("Keychain write unavailable in this unsigned/headless test environment")
+        }
+
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:keychain/exists", opener: [service, account]).readBool())
+        XCTAssertEqual(
+            try FaberSermo.open("@faberlang/apple:keychain/get", opener: [service, account]).readText(),
+            "initial-secret"
+        )
+
+        // Upsert overwrites the existing entry.
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:keychain/set",
+            opener: [service, account, "rotated-secret"]
+        ).readBool())
+        XCTAssertEqual(
+            try FaberSermo.open("@faberlang/apple:keychain/get", opener: [service, account]).readText(),
+            "rotated-secret"
+        )
+
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:keychain/delete", opener: [service, account]).readBool())
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:keychain/exists", opener: [service, account]).readBool())
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:keychain/get", opener: [service, account]).readText(), "")
+    }
 }

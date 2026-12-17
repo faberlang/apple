@@ -1,0 +1,31 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple Keychain secret storage (`apple:keychain/*`) backed by Security.framework,
+# implemented by `FaberAppleHost` / `FaberAppleKeychain`.
+
+answer 'apple:keychain/get' (list<string> args) external → string
+answer 'apple:keychain/set' (list<string> args) external → bool
+answer 'apple:keychain/delete' (list<string> args) external → bool
+answer 'apple:keychain/exists' (list<string> args) external → bool
+
+@ public
+fn get(string service, string account) → string {
+    return call 'apple:keychain/get' ([service, account]) ⊥ ""
+}
+
+@ public
+fn set(string service, string account, string secret) → bool {
+    return call 'apple:keychain/set' ([service, account, secret]) ⊥ false
+}
+
+@ public
+fn delete(string service, string account) → bool {
+    return call 'apple:keychain/delete' ([service, account]) ⊥ false
+}
+
+@ public
+fn exists(string service, string account) → bool {
+    return call 'apple:keychain/exists' ([service, account]) ⊥ false
+}
