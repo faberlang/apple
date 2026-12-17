@@ -79,11 +79,8 @@ public enum FaberAppleNotify {
 
     private static var hasBundleIdentifier: Bool {
         guard let id = Bundle.main.bundleIdentifier, !id.isEmpty else { return false }
-        #if os(macOS)
-        return Bundle.main.bundleURL.pathExtension == "app"
-        #else
-        return true
-        #endif
+        let ext = Bundle.main.bundleURL.pathExtension
+        return ext == "app" || ext == "appex"
     }
 
     private static func ensureDelegateInstalled() -> UNUserNotificationCenter? {
