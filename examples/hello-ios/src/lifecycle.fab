@@ -1,0 +1,416 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pure scene-phase, timer-ownership, and stale-tick state machine for hello-ios.
+#
+# Timer ownership uses the timer name carried by FaberAppleTimerRegistry as a
+# monotonically increasing generation identifier ("heartbeat-<gen>"). A tick is
+# accepted only while the app is active, the timer is running, and the callback
+# timer name matches the currently active generation.
+
+import from "./models"
+import from "./store"
+
+const string TIMER_NAME_PREFIX = "heartbeat-"
+
+fn no_save_intent(models.StoreState store_state) → models.SaveIntent {
+    return models.SaveIntent { requested ← false, revision ← store_state.revision, payload ← "" }
+}
+
+fn no_actions(models.StoreState store_state) → models.LifecycleActions {
+    return models.LifecycleActions { start_timer ← false, start_timer_name ← "", stop_timer ← false, stop_timer_name ← "", flush_save ← no_save_intent(store_state) }
+}
+
+fn is_timer_live(models.LifecycleState lifecycle) → bool {
+    return lifecycle.timer_running and lifecycle.active_timer_name.length() ≻ 0
+}
+
+fn is_timer_stopped(models.LifecycleState lifecycle) → bool {
+    return ¬ lifecycle.timer_running and lifecycle.active_timer_name.length() ≡ 0
+}
+
+fn enter_active(models.AppState state) → models.PhaseTransition {
+    let models.LifecycleState current ← state.lifecycle
+    let bool had_timer ← is_timer_live(current)
+    let string stop_name ← when had_timer then current.active_timer_name else ""
+    let int next_gen ← current.timer_generation + 1
+    let string next_name ← timer_name_for_generation(next_gen)
+    let models.LifecycleState next_lifecycle ← models.LifecycleState { phase ← models.PHASE_ACTIVE, timer_running ← true, timer_generation ← next_gen, active_timer_name ← next_name, tick_count ← current.tick_count }
+    let models.LifecycleActions actions ← models.LifecycleActions { start_timer ← true, start_timer_name ← next_name, stop_timer ← had_timer, stop_timer_name ← stop_name, flush_save ← no_save_intent(state.store) }
+    return models.PhaseTransition { state ← models.AppState { store ← state.store, lifecycle ← next_lifecycle }, actions ← actions }
+}
+
+fn enter_paused(models.AppState state, string next_phase) → models.PhaseTransition {
+    let models.LifecycleState current ← state.lifecycle
+    let bool should_stop ← is_timer_live(current)
+    let string stop_name ← when should_stop then current.active_timer_name else ""
+    let bool entering_background ← next_phase ≡ models.PHASE_BACKGROUND and current.phase ≢ models.PHASE_BACKGROUND
+    let models.SaveIntent flush ← when entering_background then store.background_save_intent(state.store) else no_save_intent(state.store)
+    let models.LifecycleState next_lifecycle ← models.LifecycleState { phase ← next_phase, timer_running ← false, timer_generation ← current.timer_generation, active_timer_name ← "", tick_count ← current.tick_count }
+    let models.LifecycleActions actions ← models.LifecycleActions { start_timer ← false, start_timer_name ← "", stop_timer ← should_stop, stop_timer_name ← stop_name, flush_save ← flush }
+    return models.PhaseTransition { state ← models.AppState { store ← state.store, lifecycle ← next_lifecycle }, actions ← actions }
+}
+
+@ public
+fn timer_name_for_generation(int generation) → string {
+    if generation ≼ 0 {
+        return ""
+    }
+    return "§§"(TIMER_NAME_PREFIX, generation)
+}
+
+@ public
+fn new_lifecycle() → models.LifecycleState {
+    return models.LifecycleState { phase ← models.PHASE_UNSET, timer_running ← false, timer_generation ← 0, active_timer_name ← "", tick_count ← 0 }
+}
+
+@ public
+fn new_app() → models.AppState {
+    return models.AppState { store ← store.new_store(), lifecycle ← new_lifecycle() }
+}
+
+@ public
+fn with_store(models.AppState state, models.StoreState next_store) → models.AppState {
+    return models.AppState { store ← next_store, lifecycle ← state.lifecycle }
+}
+
+@ public
+fn apply_phase(models.AppState state, string raw_phase) → models.PhaseTransition {
+    let string next_phase ← models.parse_scene_phase(raw_phase)
+    let models.LifecycleState current ← state.lifecycle
+
+    if next_phase ≡ models.PHASE_UNKNOWN {
+        return models.PhaseTransition { state ← state, actions ← no_actions(state.store) }
+    }
+
+    if next_phase ≡ models.PHASE_ACTIVE {
+        if current.phase ≡ models.PHASE_ACTIVE and is_timer_live(current) {
+            return models.PhaseTransition { state ← state, actions ← no_actions(state.store) }
+        }
+        return enter_active(state)
+    }
+
+    if next_phase ≡ current.phase and is_timer_stopped(current) {
+        return models.PhaseTransition { state ← state, actions ← no_actions(state.store) }
+    }
+    return enter_paused(state, next_phase)
+}
+
+@ public
+fn start_app(models.StoreState initial_store, string initial_phase) → models.PhaseTransition {
+    let models.AppState initial ← models.AppState { store ← initial_store, lifecycle ← new_lifecycle() }
+    return apply_phase(initial, initial_phase)
+}
+
+@ public
+fn apply_tick(models.AppState state, string timer_name) → models.TickResult {
+    let models.LifecycleState current ← state.lifecycle
+    if current.phase ≢ models.PHASE_ACTIVE or ¬ is_timer_live(current) {
+        return models.TickResult { state ← state, accepted ← false }
+    }
+    if timer_name ≢ current.active_timer_name {
+        return models.TickResult { state ← state, accepted ← false }
+    }
+    let models.LifecycleState next_lifecycle ← models.LifecycleState { phase ← current.phase, timer_running ← current.timer_running, timer_generation ← current.timer_generation, active_timer_name ← current.active_timer_name, tick_count ← current.tick_count + 1 }
+    return models.TickResult { state ← models.AppState { store ← state.store, lifecycle ← next_lifecycle }, accepted ← true }
+}
+
++++ faber test
+import from "./models"
+import from "./store"
+
+describe "initial scene phase" {
+    test "starting active starts generation 1 with no premature heartbeat" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.PhaseTransition started ← start_app(clean, "active")
+        assert started.state.lifecycle.phase ≡ models.PHASE_ACTIVE
+        assert started.state.lifecycle.timer_running
+        assert started.state.lifecycle.timer_generation ≡ 1
+        assert started.state.lifecycle.active_timer_name ≡ "heartbeat-1"
+        assert started.state.lifecycle.tick_count ≡ 0
+        assert started.actions.start_timer
+        assert started.actions.start_timer_name ≡ "heartbeat-1"
+        assert ¬started.actions.stop_timer
+        assert started.actions.stop_timer_name ≡ ""
+        assert ¬started.actions.flush_save.requested
+        assert ¬started.state.store.dirty
+
+        let models.PhaseTransition dup ← apply_phase(started.state, "active")
+        assert dup.state.lifecycle.phase ≡ models.PHASE_ACTIVE
+        assert dup.state.lifecycle.timer_running
+        assert dup.state.lifecycle.timer_generation ≡ 1
+        assert dup.state.lifecycle.active_timer_name ≡ "heartbeat-1"
+        assert dup.state.lifecycle.tick_count ≡ 0
+        assert ¬dup.actions.start_timer
+        assert ¬dup.actions.stop_timer
+        assert ¬dup.actions.flush_save.requested
+    }
+
+    test "starting inactive does not synthesize active or start timer" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.PhaseTransition started ← start_app(clean, "inactive")
+        assert started.state.lifecycle.phase ≡ models.PHASE_INACTIVE
+        assert ¬started.state.lifecycle.timer_running
+        assert started.state.lifecycle.timer_generation ≡ 0
+        assert started.state.lifecycle.active_timer_name ≡ ""
+        assert started.state.lifecycle.tick_count ≡ 0
+        assert ¬started.actions.start_timer
+        assert ¬started.actions.stop_timer
+        assert ¬started.actions.flush_save.requested
+
+        let models.TickResult tick ← apply_tick(started.state, "heartbeat-1")
+        assert ¬tick.accepted
+        assert tick.state.lifecycle.tick_count ≡ 0
+
+        let models.PhaseTransition dup ← apply_phase(started.state, "inactive")
+        assert ¬dup.actions.start_timer
+        assert ¬dup.actions.stop_timer
+        assert ¬dup.actions.flush_save.requested
+        assert ¬dup.state.lifecycle.timer_running
+    }
+
+    test "starting background never starts timer and honors store flush rules" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.PhaseTransition bg_clean ← start_app(clean, "background")
+        assert bg_clean.state.lifecycle.phase ≡ models.PHASE_BACKGROUND
+        assert ¬bg_clean.state.lifecycle.timer_running
+        assert bg_clean.state.lifecycle.timer_generation ≡ 0
+        assert bg_clean.state.lifecycle.active_timer_name ≡ ""
+        assert bg_clean.state.lifecycle.tick_count ≡ 0
+        assert ¬bg_clean.actions.start_timer
+        assert ¬bg_clean.actions.stop_timer
+        assert ¬bg_clean.actions.flush_save.requested
+
+        let models.PhaseTransition dup ← apply_phase(bg_clean.state, "background")
+        assert ¬dup.actions.start_timer
+        assert ¬dup.actions.stop_timer
+        assert ¬dup.actions.flush_save.requested
+
+        let models.StoreState seeded ← store.apply_load("missing", "")
+        let models.PhaseTransition bg_seeded ← start_app(seeded, "background")
+        assert bg_seeded.state.lifecycle.phase ≡ models.PHASE_BACKGROUND
+        assert ¬bg_seeded.state.lifecycle.timer_running
+        assert ¬bg_seeded.actions.start_timer
+        assert ¬bg_seeded.actions.stop_timer
+        assert bg_seeded.actions.flush_save.requested
+        assert bg_seeded.actions.flush_save.revision ≡ 1
+
+        let models.PhaseTransition dup_seeded ← apply_phase(bg_seeded.state, "background")
+        assert ¬dup_seeded.actions.flush_save.requested
+
+        let models.StoreState failed ← store.apply_load("error", "EACCES")
+        let models.PhaseTransition bg_failed ← start_app(failed, "background")
+        assert ¬bg_failed.actions.start_timer
+        assert ¬bg_failed.actions.stop_timer
+        assert ¬bg_failed.actions.flush_save.requested
+    }
+
+    test "unknown initial phase stays unset with no timer or flush actions" {
+        let models.StoreState seeded ← store.apply_load("missing", "")
+        let models.PhaseTransition started ← start_app(seeded, "bogus")
+        assert started.state.lifecycle.phase ≡ models.PHASE_UNSET
+        assert ¬started.state.lifecycle.timer_running
+        assert started.state.lifecycle.timer_generation ≡ 0
+        assert started.state.lifecycle.active_timer_name ≡ ""
+        assert ¬started.actions.start_timer
+        assert ¬started.actions.stop_timer
+        assert ¬started.actions.flush_save.requested
+
+        let models.TickResult tick ← apply_tick(started.state, "")
+        assert ¬tick.accepted
+        assert tick.state.lifecycle.tick_count ≡ 0
+    }
+}
+
+describe "timer ownership and stale ticks" {
+    test "active to inactive to active keeps one live timer and rejects stale ticks" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.PhaseTransition s1 ← start_app(clean, "active")
+        let string gen1 ← s1.actions.start_timer_name
+
+        let models.TickResult t1 ← apply_tick(s1.state, gen1)
+        assert t1.accepted
+        assert t1.state.lifecycle.tick_count ≡ 1
+
+        let models.TickResult wrong1 ← apply_tick(t1.state, "wrong")
+        assert ¬wrong1.accepted
+        assert wrong1.state.lifecycle.tick_count ≡ 1
+
+        let models.TickResult wrong2 ← apply_tick(t1.state, "")
+        assert ¬wrong2.accepted
+        assert wrong2.state.lifecycle.tick_count ≡ 1
+
+        let models.TickResult wrong3 ← apply_tick(t1.state, "heartbeat-2")
+        assert ¬wrong3.accepted
+        assert wrong3.state.lifecycle.tick_count ≡ 1
+
+        let models.PhaseTransition pause1 ← apply_phase(t1.state, "inactive")
+        assert pause1.state.lifecycle.phase ≡ models.PHASE_INACTIVE
+        assert ¬pause1.state.lifecycle.timer_running
+        assert pause1.state.lifecycle.active_timer_name ≡ ""
+        assert pause1.actions.stop_timer
+        assert pause1.actions.stop_timer_name ≡ gen1
+        assert ¬pause1.actions.start_timer
+        assert ¬pause1.actions.flush_save.requested
+
+        let models.PhaseTransition pause2 ← apply_phase(pause1.state, "inactive")
+        assert ¬pause2.state.lifecycle.timer_running
+        assert ¬pause2.actions.stop_timer
+        assert ¬pause2.actions.start_timer
+        assert ¬pause2.actions.flush_save.requested
+
+        let models.TickResult while_paused ← apply_tick(pause2.state, gen1)
+        assert ¬while_paused.accepted
+        assert while_paused.state.lifecycle.tick_count ≡ 1
+
+        let models.PhaseTransition resume1 ← apply_phase(pause2.state, "active")
+        let string gen2 ← resume1.actions.start_timer_name
+        assert gen2 ≢ gen1
+        assert resume1.state.lifecycle.timer_running
+        assert resume1.state.lifecycle.timer_generation ≡ 2
+        assert resume1.state.lifecycle.active_timer_name ≡ gen2
+        assert resume1.actions.start_timer
+        assert ¬resume1.actions.stop_timer
+
+        let models.PhaseTransition resume_dup ← apply_phase(resume1.state, "active")
+        assert ¬resume_dup.actions.start_timer
+        assert ¬resume_dup.actions.stop_timer
+        assert resume_dup.state.lifecycle.active_timer_name ≡ gen2
+        assert resume_dup.state.lifecycle.timer_generation ≡ 2
+
+        let models.TickResult late_gen1 ← apply_tick(resume_dup.state, gen1)
+        assert ¬late_gen1.accepted
+        assert late_gen1.state.lifecycle.tick_count ≡ 1
+
+        let models.TickResult t2 ← apply_tick(late_gen1.state, gen2)
+        assert t2.accepted
+        assert t2.state.lifecycle.tick_count ≡ 2
+    }
+
+    test "active to background to active handles duplicate pauses and late ticks" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.PhaseTransition s1 ← start_app(clean, "active")
+        let string gen1 ← s1.actions.start_timer_name
+
+        let models.PhaseTransition bg1 ← apply_phase(s1.state, "background")
+        assert bg1.state.lifecycle.phase ≡ models.PHASE_BACKGROUND
+        assert ¬bg1.state.lifecycle.timer_running
+        assert bg1.state.lifecycle.active_timer_name ≡ ""
+        assert bg1.actions.stop_timer
+        assert bg1.actions.stop_timer_name ≡ gen1
+        assert ¬bg1.actions.start_timer
+        assert ¬bg1.actions.flush_save.requested
+
+        let models.PhaseTransition bg2 ← apply_phase(bg1.state, "background")
+        assert ¬bg2.state.lifecycle.timer_running
+        assert ¬bg2.actions.stop_timer
+        assert ¬bg2.actions.start_timer
+        assert ¬bg2.actions.flush_save.requested
+
+        let models.TickResult while_bg ← apply_tick(bg2.state, gen1)
+        assert ¬while_bg.accepted
+        assert while_bg.state.lifecycle.tick_count ≡ 0
+
+        let models.PhaseTransition resume ← apply_phase(bg2.state, "active")
+        let string gen2 ← resume.actions.start_timer_name
+        assert gen2 ≢ gen1
+        assert resume.state.lifecycle.timer_running
+        assert resume.actions.start_timer
+        assert ¬resume.actions.stop_timer
+
+        let models.TickResult late1 ← apply_tick(resume.state, gen1)
+        assert ¬late1.accepted
+        assert late1.state.lifecycle.tick_count ≡ 0
+
+        let models.TickResult live2 ← apply_tick(late1.state, gen2)
+        assert live2.accepted
+        assert live2.state.lifecycle.tick_count ≡ 1
+
+        let models.PhaseTransition bg3 ← apply_phase(live2.state, "background")
+        let models.PhaseTransition resume2 ← apply_phase(bg3.state, "active")
+        let string gen3 ← resume2.actions.start_timer_name
+        assert gen3 ≢ gen1
+        assert gen3 ≢ gen2
+        assert ¬apply_tick(resume2.state, gen1).accepted
+        assert ¬apply_tick(resume2.state, gen2).accepted
+        assert apply_tick(resume2.state, gen3).accepted
+    }
+
+    test "duplicate active or inactive with inconsistent timer state restores invariant" {
+        let models.StoreState clean ← store.apply_load("ok", "")
+        let models.AppState stray_active ← models.AppState { store ← clean, lifecycle ← models.LifecycleState { phase ← models.PHASE_ACTIVE, timer_running ← false, timer_generation ← 1, active_timer_name ← "", tick_count ← 0 } }
+        let models.PhaseTransition healed_active ← apply_phase(stray_active, "active")
+        assert healed_active.state.lifecycle.timer_running
+        assert healed_active.state.lifecycle.timer_generation ≡ 2
+        assert healed_active.actions.start_timer
+        assert healed_active.actions.start_timer_name ≡ "heartbeat-2"
+        assert ¬healed_active.actions.stop_timer
+
+        let models.AppState stray_bg ← models.AppState { store ← clean, lifecycle ← models.LifecycleState { phase ← models.PHASE_BACKGROUND, timer_running ← true, timer_generation ← 2, active_timer_name ← "heartbeat-2", tick_count ← 0 } }
+        let models.PhaseTransition healed_bg ← apply_phase(stray_bg, "background")
+        assert ¬healed_bg.state.lifecycle.timer_running
+        assert healed_bg.state.lifecycle.active_timer_name ≡ ""
+        assert healed_bg.actions.stop_timer
+        assert healed_bg.actions.stop_timer_name ≡ "heartbeat-2"
+        assert ¬healed_bg.actions.flush_save.requested
+    }
+}
+
+describe "tick purity and background flush storage rules" {
+    test "timer activity alone never dirties notes or triggers background save" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.PhaseTransition s1 ← start_app(clean, "active")
+        let string gen1 ← s1.actions.start_timer_name
+        let models.TickResult t1 ← apply_tick(s1.state, gen1)
+        let models.TickResult t2 ← apply_tick(t1.state, "wrong")
+        let models.TickResult t3 ← apply_tick(t2.state, gen1)
+        assert t3.state.lifecycle.tick_count ≡ 2
+        assert ¬t3.state.store.dirty
+        assert t3.state.store.revision ≡ 0
+        assert ¬store.save_intent(t3.state.store).requested
+
+        let models.PhaseTransition bg ← apply_phase(t3.state, "background")
+        assert bg.actions.stop_timer
+        assert ¬bg.actions.flush_save.requested
+        assert ¬bg.state.store.dirty
+    }
+
+    test "background flush follows storage rules after inactive" {
+        let models.StoreState clean ← store.apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.StoreState dirty ← store.apply_edit(clean, models.NoteEdit { id ← 1, title ← "Title", body ← "Edited" })
+        let models.PhaseTransition s_dirty ← start_app(dirty, "active")
+        let models.PhaseTransition pause_dirty ← apply_phase(s_dirty.state, "inactive")
+        assert pause_dirty.actions.stop_timer
+        assert ¬pause_dirty.actions.flush_save.requested
+        let models.PhaseTransition bg_dirty ← apply_phase(pause_dirty.state, "background")
+        assert ¬bg_dirty.actions.stop_timer
+        assert bg_dirty.actions.flush_save.requested
+        assert bg_dirty.actions.flush_save.revision ≡ dirty.revision
+        assert store.decode_document(bg_dirty.actions.flush_save.payload).notes[0].body ≡ "Edited"
+
+        let models.PhaseTransition bg_dirty_dup ← apply_phase(bg_dirty.state, "background")
+        assert ¬bg_dirty_dup.actions.stop_timer
+        assert ¬bg_dirty_dup.actions.flush_save.requested
+
+        let models.StoreState acked ← store.apply_write_ack(bg_dirty.state.store, models.WriteAck { revision ← dirty.revision, ok ← true, error_message ← "" })
+        let models.PhaseTransition resume_clean ← apply_phase(with_store(bg_dirty.state, acked), "active")
+        let models.PhaseTransition pause_clean ← apply_phase(resume_clean.state, "inactive")
+        let models.PhaseTransition bg_clean ← apply_phase(pause_clean.state, "background")
+        assert ¬bg_clean.actions.stop_timer
+        assert ¬bg_clean.actions.flush_save.requested
+
+        let models.StoreState failed ← store.apply_load("error", "corrupt")
+        let models.PhaseTransition s_failed ← start_app(failed, "active")
+        let models.PhaseTransition pause_failed ← apply_phase(s_failed.state, "inactive")
+        let models.PhaseTransition bg_failed ← apply_phase(pause_failed.state, "background")
+        assert ¬bg_failed.actions.stop_timer
+        assert ¬bg_failed.actions.flush_save.requested
+
+        let models.PhaseTransition s_unloaded ← start_app(store.new_store(), "active")
+        let models.PhaseTransition pause_unloaded ← apply_phase(s_unloaded.state, "inactive")
+        let models.PhaseTransition bg_unloaded ← apply_phase(pause_unloaded.state, "background")
+        assert ¬bg_unloaded.actions.stop_timer
+        assert ¬bg_unloaded.actions.flush_save.requested
+    }
+}

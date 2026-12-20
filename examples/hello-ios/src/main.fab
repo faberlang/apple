@@ -5,6 +5,7 @@ locale = "en"
 # Public English package entry for hello-ios.
 # Host bindings and the SwiftUI shell are added in follow-up PRs.
 
+import from "./lifecycle"
 import from "./models"
 import from "./store"
 
@@ -60,6 +61,31 @@ fn decode_notes(string raw) → models.DecodeResult {
     return store.decode_document(raw)
 }
 
+@ public
+fn new_app() → models.AppState {
+    return lifecycle.new_app()
+}
+
+@ public
+fn start_app(models.StoreState initial_store, string initial_phase) → models.PhaseTransition {
+    return lifecycle.start_app(initial_store, initial_phase)
+}
+
+@ public
+fn load_app(models.AppState state, string status, string text) → models.AppState {
+    return lifecycle.with_store(state, store.apply_load(status, text))
+}
+
+@ public
+fn transition_phase(models.AppState state, string phase) → models.PhaseTransition {
+    return lifecycle.apply_phase(state, phase)
+}
+
+@ public
+fn receive_tick(models.AppState state, string timer_name) → models.TickResult {
+    return lifecycle.apply_tick(state, timer_name)
+}
+
 +++ faber test
 import from "./models"
 
@@ -88,5 +114,23 @@ describe "hello-ios entry" {
         assert reloaded.notes.length() ≡ 1
         assert reloaded.notes[0].title ≡ "Trip ✈️"
         assert reloaded.notes[0].body ≡ "Pack charger\nand cables\t✓"
+    }
+
+    test "lifecycle entry starts from real phase, guards ticks, and flushes on background" {
+        let models.AppState loaded ← load_app(new_app(), "ok", "v1\n1\tNote\tInitial")
+        let models.PhaseTransition active ← transition_phase(loaded, "active")
+        assert active.actions.start_timer
+        assert active.state.lifecycle.tick_count ≡ 0
+
+        let models.TickResult tick1 ← receive_tick(active.state, active.actions.start_timer_name)
+        assert tick1.accepted
+        assert tick1.state.lifecycle.tick_count ≡ 1
+        assert ¬tick1.state.store.dirty
+
+        let models.AppState edited ← start_app(edit_note(tick1.state.store, 1, "Note", "Changed"), "inactive").state
+        let models.PhaseTransition bg ← transition_phase(edited, "background")
+        assert ¬bg.actions.stop_timer
+        assert bg.actions.flush_save.requested
+        assert bg.actions.flush_save.revision ≡ 1
     }
 }

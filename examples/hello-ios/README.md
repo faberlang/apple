@@ -1,6 +1,6 @@
 # hello-ios
 
-A pure Faber note-store package (`src/models.fab`, `src/store.fab`, `src/main.fab`) that serves as the core for the iOS reference app. Host bindings, lifecycle/timer state, and the SwiftUI shell are added in follow-up PRs.
+A pure Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/main.fab`) that serves as the core for the iOS reference app. Host bindings and the SwiftUI shell are added in follow-up PRs.
 
 ## Record Format
 
@@ -15,6 +15,13 @@ A pure Faber note-store package (`src/models.fab`, `src/store.fab`, `src/main.fa
 - **`"ok"` with valid empty or non-empty text:** enters `loaded` without seeding and never requests a write.
 - **`"error"`, unknown status, or malformed payload:** enters the protected `error` state; edits, write acknowledgements, and background flush events cannot replace the source.
 - **Dirty tracking & retries:** real edits bump `revision` and mark the store dirty; no-op edits stay clean. Successful writes clear `dirty` only when acknowledging the latest revision; failed writes preserve `dirty` and retry with the same payload.
+
+## Scene Phase, Timer Ownership & Stale Ticks
+
+- **Real initial phase:** `start_app` and `transition_phase` accept `"active"`, `"inactive"`, or `"background"` (unknown tokens stay unset with no actions). Only `"active"` starts the heartbeat timer; no synthetic active phase or premature tick is emitted.
+- **Generation-tagged timers:** each activation allocates a unique `heartbeat-<generation>` timer name matching the payload carried by `FaberAppleTimerRegistry`. Transitions derive `start_timer`, `stop_timer`, and `flush_save` actions while keeping `timer_running` consistent, and duplicate phase events emit no duplicate actions.
+- **Stale tick rejection & purity:** `receive_tick` accepts a tick only while `active` with `timer_running == true` and an exact match on `active_timer_name`. Wrong-name, paused, and late ticks from earlier activations are rejected, and accepted ticks never dirty the note store.
+- **Background flush:** transitioning into `background` (including after `inactive`) delegates `flush_save` to `background_save_intent` so clean, unloaded, and protected error stores never emit writes.
 
 ## Fast Loop
 
