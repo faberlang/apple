@@ -12,7 +12,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get_checked`, `exists_checked`, `set`, `delete`; legacy blocking `get`, `exists`)
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
   - `apple:url/*`: outbound system URL opening (`open`) and removable inbound custom URL / Universal Link callback subscriptions (`subscribe_inbound`, `unsubscribe_inbound`)
-  - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
+  - `apple:json/*`: Foundation-backed dot-path JSON inspection, ordered parse-once batching, and quoting (`has`, `get`, `len`, `raw`, `quote`, `batch`)
   - `apple:http/*`: asynchronous `URLSession` HTTP client with cancellation (`request`, `cancel`)
   - `apple:ws/*`: persistent bidirectional `URLSessionWebSocketTask` client (`connect`, `send`, `ping`, `close`, `state`)
   - `apple:net/*`: advisory `NWPathMonitor` subscriptions with ordered snapshots (`subscribe`, `unsubscribe`, `current`) — never gates requests or auto-reconnects
@@ -258,6 +258,19 @@ Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **vi
   - **Authorization changes:** `request_auth` updates the snapshot on grant (`"authorized"`) or clean non-error denial (`"denied"`), superseding earlier in-flight lookups. Changes made in System Settings / Settings are not pushed automatically; call `get_status` on launch and on lifecycle resume (`"active"` via `apple:app/subscribe_lifecycle`).
 - **Failure behavior & teardown:** Wrong opener types throw `FaberSermoFault(kind: "wrong_type")`; blank or whitespace-only `callback_route` values return `false` synchronously without querying settings or emitting a callback. With no host installed, direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")` and `src/notify.fab` wrappers fall back to `false`. Call `FaberAppleNotify.resetPendingLookups()` on teardown or between tests to drop in-flight and queued late callbacks and reset the cached snapshot.
 - **Unchanged routes:** `apple:notify/request_auth`, `apple:notify/post` (including action click callbacks via `FaberAppleEvents`), and `apple:notify/remove` continue working with the same unbundled guard.
+
+## Parse-Once JSON Batch Reads (`apple:json/batch`)
+
+Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** via `src/json.fab`, `FaberAppleJSON.batch(json:queries:)`, and `FaberAppleHost` (both short `apple:json/batch` and canonical `@faberlang/apple:json/batch` names). No global document cache is retained across calls.
+
+| Route | Opener payload | Return | Faber wrapper (`src/json.fab`) |
+| --- | --- | --- | --- |
+| `apple:json/batch` | `[json_str, op0, dot_path0, op1, dot_path1, ...]` (`list<string>`) | `list<string>` | `batch(string json_str, list<string> ops_and_paths) → list<string>` |
+
+- **Result encoding (exact UTF-8 parity with single reads):** Returns one string per query in exact input order, preserving duplicates. Valid `op` values are `"has"` (`"true"` / `"false"`), `"get"` (extracted scalar/subtree string, or `""` for missing/`null`), `"len"` (decimal element/key count, or `"0"` for missing/scalar), and `"raw"` (re-serialized JSON subtree with sorted keys, `"null"` for JSON null, or `""` for missing).
+- **Empty & miss behavior:** An empty query list (`[json_str]`) returns `[]` without parsing `json_str`. Invalid JSON or absent paths return per-item miss defaults (`"false"`, `""`, `"0"`, `""`) matching legacy single-read helpers byte-for-byte.
+- **Malformed openers & legacy compatibility:** Missing `json_str`, odd-length `ops_and_paths`, or unknown/wrong-case ops throw `FaberSermoFault(kind: "invalid_argument")` before parsing; wrong opener types throw `FaberSermoFault(kind: "wrong_type")`. When no host is installed, the `src/json.fab` wrapper falls back to `[]`. Legacy single-read `apple:json/{has,get,len,raw,quote}` routes remain unchanged.
+- **Measured benefit:** See [docs/json-read-benchmark.md](docs/json-read-benchmark.md) for `#30` selection data and `#31` before/after shipped results (`~11×` faster on 50-query walks including cold never-repeated documents, with `0 B` retained memory).
 
 ## iOS Scene Presentation Anchors
 
@@ -635,13 +648,13 @@ To run the generated host probe directly (or verify negative controls for absent
 
 See [Tests/HostProbeFixture/README.md](Tests/HostProbeFixture/README.md) for how to add a route case.
 
-To run the opt-in JSON read benchmark (comparing baseline `FaberAppleJSON`, a byte-exact `Data`-keyed LRU cache prototype, and a parse-once batch prototype; not part of `./scripta/check`):
+To run the opt-in JSON read benchmark (comparing baseline `FaberAppleJSON` single reads, a benchmark-only `Data`-keyed LRU cache reference prototype, and the shipped `FaberAppleJSON.batch` / `@faberlang/apple:json/batch` implementation; not part of `./scripta/check`):
 
 ```bash
 ./scripta/bench-json --iterations 100 --warmup 15
 ```
 
-See [docs/json-read-benchmark.md](docs/json-read-benchmark.md) for methodology, byte-parity checks, measured results, and the production decision.
+See [docs/json-read-benchmark.md](docs/json-read-benchmark.md) for methodology, byte-parity checks, before/after measured results, and design rationale.
 
 ### 3. Full iOS Simulator Round Trip (and CI)
 

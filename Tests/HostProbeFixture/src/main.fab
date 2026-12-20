@@ -218,3 +218,19 @@ fn probe_web_auth_cancel(string id) → string {
 answer 'probe:web_auth_cancel' (string id) → string {
     return probe_web_auth_cancel(id)
 }
+
+@ public
+fn probe_json_batch(string json_str, list<string> ops_and_paths) → list<string> {
+    return apple.json_batch(json_str, ops_and_paths)
+}
+
+answer 'probe:json_batch' (list<string> args) → list<string> {
+    if args.length() ≺ 1 {
+        return []
+    }
+    mut list<string> ops_and_paths ← []
+    for range 1 ‥ args.length() let i {
+        ops_and_paths.append(args[i])
+    }
+    return probe_json_batch(args[0], ops_and_paths)
+}

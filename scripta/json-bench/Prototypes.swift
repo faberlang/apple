@@ -2,8 +2,9 @@ import Foundation
 import FaberApple
 import FaberRuntime
 
-// Shared lookup/serialization logic mirroring production `FaberAppleJSON` exactly.
-// Production `Sources/FaberApple/FaberAppleJSON.swift` remains untouched in this PR.
+// Benchmark support comparing baseline `FaberAppleJSON` single reads, the benchmark-only
+// `Data`-keyed LRU cache reference prototype (not shipped), and the shipped production
+// `FaberAppleJSON.batch(json:queries:)` implementation.
 enum SharedJSON {
     enum LookupResult {
         case missing
@@ -320,7 +321,7 @@ final class DataCachePrototype: @unchecked Sendable {
     }
 }
 
-// MARK: - Variant 3: Parse-once batch prototype
+// MARK: - Variant 3: Shipped production FaberAppleJSON.batch
 
 struct BatchStats: Encodable {
     var parses: Int = 0
@@ -328,27 +329,36 @@ struct BatchStats: Encodable {
     var queries: Int = 0
 }
 
-final class BatchPrototype {
+final class BatchProductionAdapter {
     var stats = BatchStats()
 
     func resetStats() {
         stats = BatchStats()
     }
 
-    func queryBatch(json: String, queries: [QuerySpec]) -> [QueryResult] {
-        stats.batches += 1
-        stats.parses += 1
-        stats.queries += queries.count
-        let root = SharedJSON.parse(data: Data(json.utf8))
-        var results: [QueryResult] = []
-        results.reserveCapacity(queries.count)
-        for query in queries {
-            results.append(SharedJSON.evaluate(root: root, op: query.op, path: query.path))
+    static func toProductionQueries(_ queries: [QuerySpec]) -> [FaberAppleJSON.Query] {
+        queries.map { q in
+            let op: FaberAppleJSON.QueryOp
+            switch q.op {
+            case .has: op = .has
+            case .get: op = .get
+            case .len: op = .len
+            case .raw: op = .raw
+            }
+            return FaberAppleJSON.Query(op: op, path: q.path)
         }
-        return results
     }
 
-    /// Packed `[String]` opener format matching `FaberSermo` route conventions:
+    func queryBatch(json: String, queries: [QuerySpec], prodQueries: [FaberAppleJSON.Query]) -> [String] {
+        stats.batches += 1
+        if !prodQueries.isEmpty {
+            stats.parses += 1
+        }
+        stats.queries += prodQueries.count
+        return FaberAppleJSON.batch(json: json, queries: prodQueries)
+    }
+
+    /// Packed `[String]` opener format matching production `apple:json/batch`:
     /// `[json, op0, path0, op1, path1, ...]`.
     static func encodeOpener(json: String, queries: [QuerySpec]) -> [String] {
         var args: [String] = []
@@ -359,40 +369,6 @@ final class BatchPrototype {
             args.append(q.path)
         }
         return args
-    }
-
-    /// Route handler simulating a future `apple:json/batch` returning `[String]` results
-    /// (bool as `"true"`/`"false"`, int as decimal text, string/raw verbatim).
-    static func handleBatchOpener(_ opener: Any?) throws -> [String] {
-        let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: "@faberlang/apple:json/batch")
-        guard args.count >= 1, (args.count - 1) % 2 == 0 else {
-            throw FaberSermoFault(
-                kind: "invalid_argument",
-                message: "apple:json/batch expects [jsonStr, op, dotPath, ...]"
-            )
-        }
-        let json = args[0]
-        let root = SharedJSON.parse(data: Data(json.utf8))
-        let count = (args.count - 1) / 2
-        var out: [String] = []
-        out.reserveCapacity(count)
-        var i = 1
-        while i < args.count {
-            let opRaw = args[i]
-            let path = args[i + 1]
-            i += 2
-            guard let op = QueryOp(rawValue: opRaw) else {
-                out.append("")
-                continue
-            }
-            let result = SharedJSON.evaluate(root: root, op: op, path: path)
-            switch result {
-            case .bool(let flag): out.append(flag ? "true" : "false")
-            case .text(let str): out.append(str)
-            case .int(let num): out.append(String(num))
-            }
-        }
-        return out
     }
 }
 

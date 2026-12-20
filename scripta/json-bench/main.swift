@@ -165,13 +165,26 @@ func validateParity(workloads: [WorkloadFixture], cacheBudgetBytes: Int) -> (
 ) {
     let baseline = BaselinePrototype()
     let cache = DataCachePrototype(budgetBytes: cacheBudgetBytes)
-    let batch = BatchPrototype()
+    let batch = BatchProductionAdapter()
     var checks = 0
+
+    func batchResultToQueryResult(op: QueryOp, value: String) -> QueryResult {
+        switch op {
+        case .has:
+            return .bool(value == "true")
+        case .get, .raw:
+            return .text(value)
+        case .len:
+            return .int(Int(value) ?? 0)
+        }
+    }
 
     func assertByteEqual(label: String, doc: String, queries: [QuerySpec]) {
         let baseOut = queries.map { baseline.query(json: doc, op: $0.op, path: $0.path) }
         let cacheOut = queries.map { cache.query(json: doc, op: $0.op, path: $0.path) }
-        let batchOut = batch.queryBatch(json: doc, queries: queries)
+        let prodQueries = BatchProductionAdapter.toProductionQueries(queries)
+        let batchRaw = batch.queryBatch(json: doc, queries: queries, prodQueries: prodQueries)
+        let batchOut = zip(queries, batchRaw).map { batchResultToQueryResult(op: $0.op, value: $1) }
 
         guard baseOut.count == cacheOut.count && baseOut.count == batchOut.count else {
             fputs("PARITY FAIL [\(label)]: result count mismatch\n", stderr)
@@ -520,14 +533,21 @@ func runWorkloads(workloads: [WorkloadFixture], config: Config) -> [WorkloadRepo
         let cacheDist = Distribution.compute(cacheSamples)
         cache.clear()
 
-        // 3. Parse-once batch
-        let batch = BatchPrototype()
+        // 3. Shipped production parse-once batch (`FaberAppleJSON.batch`)
+        let batch = BatchProductionAdapter()
+        let prodQueriesFor = { (qs: [[QuerySpec]]) -> [[FaberAppleJSON.Query]] in
+            qs.map { BatchProductionAdapter.toProductionQueries($0) }
+        }
+        let staticProdQs = prodQueriesFor(workload.queriesPerDocument)
+        let coldWarmupProdQs = coldWarmupStreams.map { prodQueriesFor($0.1) }
+        let coldTimedProdQs = coldTimedStreams.map { prodQueriesFor($0.1) }
         for r in 0..<warmup {
             let docs = workload.id == "cold_unique" ? coldWarmupStreams[r].0 : workload.documents
             let qs = workload.id == "cold_unique" ? coldWarmupStreams[r].1 : workload.queriesPerDocument
+            let pqs = workload.id == "cold_unique" ? coldWarmupProdQs[r] : staticProdQs
             autoreleasepool {
                 for (d, doc) in docs.enumerated() {
-                    _ = batch.queryBatch(json: doc, queries: qs[d])
+                    _ = batch.queryBatch(json: doc, queries: qs[d], prodQueries: pqs[d])
                 }
             }
         }
@@ -539,13 +559,18 @@ func runWorkloads(workloads: [WorkloadFixture], config: Config) -> [WorkloadRepo
         for r in 0..<reps {
             let docs = workload.id == "cold_unique" ? coldTimedStreams[r].0 : workload.documents
             let qs = workload.id == "cold_unique" ? coldTimedStreams[r].1 : workload.queriesPerDocument
+            let pqs = workload.id == "cold_unique" ? coldTimedProdQs[r] : staticProdQs
             var iterChecksum: UInt64 = 14_695_981_039_346_656_037
             let elapsed = measureNs {
                 autoreleasepool {
                     for (d, doc) in docs.enumerated() {
-                        let results = batch.queryBatch(json: doc, queries: qs[d])
-                        for res in results {
-                            res.updateChecksum(&iterChecksum)
+                        let results = batch.queryBatch(json: doc, queries: qs[d], prodQueries: pqs[d])
+                        for (idx, value) in results.enumerated() {
+                            switch qs[d][idx].op {
+                            case .has: fnv1aUpdate(&iterChecksum, bool: value == "true")
+                            case .get, .raw: fnv1aUpdate(&iterChecksum, string: value)
+                            case .len: fnv1aUpdate(&iterChecksum, int: Int(value) ?? 0)
+                            }
                         }
                     }
                 }
@@ -630,44 +655,9 @@ func runWorkloads(workloads: [WorkloadFixture], config: Config) -> [WorkloadRepo
     return reports
 }
 
-// Direct route-return helper for batch benchmark (since FaberSermo exposes readText/readInt/readBool).
-// Uses a newline-free length-prefixed framing on readText() just like FaberAppleFSReadResult uses prefix framing,
-// measuring real end-to-end FaberSermo.open(...).readText() serialization + decoding cost!
-private func encodeLengthPrefixed(_ values: [String]) -> String {
-    var total = 0
-    for v in values { total += v.utf8.count + 12 }
-    var out = String()
-    out.reserveCapacity(total)
-    for v in values {
-        out.append("\(v.utf8.count):")
-        out.append(v)
-    }
-    return out
-}
-
-private func decodeLengthPrefixed(_ framed: String) -> [String] {
-    var results: [String] = []
-    let bytes = Array(framed.utf8)
-    var i = 0
-    while i < bytes.count {
-        var len = 0
-        while i < bytes.count && bytes[i] != 0x3A { // ':'
-            len = len * 10 + Int(bytes[i] - 0x30)
-            i += 1
-        }
-        i += 1 // skip ':'
-        let end = min(bytes.count, i + len)
-        if let s = String(bytes: bytes[i..<end], encoding: .utf8) {
-            results.append(s)
-        } else {
-            results.append("")
-        }
-        i = end
-    }
-    return results
-}
-
-func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
+// Measure real shipped `FaberAppleHost` dynamic dispatch & `FaberSermo` route overhead,
+// including native `[String]` batch returns via `readValue([String].self)`.
+func runRouteBenchmarks(config: Config) -> [RouteResult] {
     FaberSermo.reset()
     let host = FaberAppleHost()
     host.install()
@@ -680,14 +670,8 @@ func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
         QuerySpec(op: .has, path: "ok"),
         QuerySpec(op: .get, path: "id"),
     ]
-    let packedMediumOpener = BatchPrototype.encodeOpener(json: mediumDoc, queries: walk)
-    let packedTinyOpener = BatchPrototype.encodeOpener(json: tinyDoc, queries: tinyWalk)
-
-    // Register framed batch route returning length-prefixed UTF-8 payload over FaberSermo.readText().
-    FaberSermo.registerRoute("@faberlang/apple:json/batch") { opener in
-        let values = try BatchPrototype.handleBatchOpener(opener)
-        return encodeLengthPrefixed(values)
-    }
+    let packedMediumOpener = BatchProductionAdapter.encodeOpener(json: mediumDoc, queries: walk)
+    let packedTinyOpener = BatchProductionAdapter.encodeOpener(json: tinyDoc, queries: tinyWalk)
 
     var checksum: UInt64 = 14_695_981_039_346_656_037
     let reps = config.iterations
@@ -738,8 +722,7 @@ func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
     }
     let tinySermoBatch = sample {
         for _ in 0..<20 {
-            let text = try FaberSermo.open("@faberlang/apple:json/batch", opener: packedTinyOpener).readText()
-            let values = decodeLengthPrefixed(text)
+            let values = try FaberSermo.open("@faberlang/apple:json/batch", opener: packedTinyOpener).readValue([String].self)
             for s in values { fnv1aUpdate(&checksum, string: s) }
         }
     }
@@ -765,8 +748,17 @@ func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
             }
         }
     }
+    let medSermoBatch = sample {
+        let values = try FaberSermo.open("@faberlang/apple:json/batch", opener: packedMediumOpener).readValue([String].self)
+        for s in values { fnv1aUpdate(&checksum, string: s) }
+    }
+    let medSermoBatchWithEncode = sample {
+        let opener = BatchProductionAdapter.encodeOpener(json: mediumDoc, queries: walk)
+        let values = try FaberSermo.open("@faberlang/apple:json/batch", opener: opener).readValue([String].self)
+        for s in values { fnv1aUpdate(&checksum, string: s) }
+    }
 
-    // Install warm cache-backed single-read handlers to measure full Sermo overhead on cache hits.
+    // Install warm cache-backed single-read handlers (benchmark-only reference; not shipped).
     let cache = DataCachePrototype(budgetBytes: config.cacheBudgetBytes)
     _ = cache.resolveRoot(json: mediumDoc)
     FaberSermo.registerRoute("@faberlang/apple:json/has") { opener in
@@ -801,22 +793,11 @@ func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
         }
     }
 
-    let medSermoBatch = sample {
-        let text = try FaberSermo.open("@faberlang/apple:json/batch", opener: packedMediumOpener).readText()
-        let values = decodeLengthPrefixed(text)
-        for s in values { fnv1aUpdate(&checksum, string: s) }
-    }
-    let medSermoBatchWithEncode = sample {
-        let opener = BatchPrototype.encodeOpener(json: mediumDoc, queries: walk)
-        let text = try FaberSermo.open("@faberlang/apple:json/batch", opener: opener).readText()
-        let values = decodeLengthPrefixed(text)
-        for s in values { fnv1aUpdate(&checksum, string: s) }
-    }
-
-    // Sanity check: confirm framed batch output matches baseline byte-for-byte.
-    let framedCheck = decodeLengthPrefixed(try! FaberSermo.open("@faberlang/apple:json/batch", opener: packedMediumOpener).readText())
-    guard framedCheck.count == walk.count else {
-        fputs("PARITY FAIL [route_batch_framed]: count mismatch\n", stderr)
+    // Reinstall real host and sanity-check shipped route byte-for-byte against single-read baseline.
+    host.install()
+    let routeCheck = try! FaberSermo.open("@faberlang/apple:json/batch", opener: packedMediumOpener).readValue([String].self)
+    guard routeCheck.count == walk.count else {
+        fputs("PARITY FAIL [route_batch_native]: count mismatch\n", stderr)
         exit(1)
     }
     for (idx, q) in walk.enumerated() {
@@ -827,8 +808,8 @@ func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
         case .len: expected = String(FaberAppleJSON.len(json: mediumDoc, path: q.path))
         case .raw: expected = FaberAppleJSON.raw(json: mediumDoc, path: q.path)
         }
-        if Array(framedCheck[idx].utf8) != Array(expected.utf8) {
-            fputs("PARITY FAIL [route_batch_framed]: byte mismatch at query #\(idx)\n", stderr)
+        if Array(routeCheck[idx].utf8) != Array(expected.utf8) {
+            fputs("PARITY FAIL [route_batch_native]: byte mismatch at query #\(idx)\n", stderr)
             exit(1)
         }
     }
@@ -863,7 +844,7 @@ func runRouteBenchmarksFramed(config: Config) -> [RouteResult] {
             speedupVsBaselineSermo: 1.0
         ),
         RouteResult(
-            path: "tiny_sermo_batch_framed_x20",
+            path: "tiny_sermo_batch_native_x20",
             documentBytes: tinyDoc.utf8.count,
             queriesPerCycle: tinyWalk.count * 20,
             time: tinySermoBatch,
@@ -945,7 +926,7 @@ func printTextReport(_ report: BenchmarkReport) {
     }
     print("")
 
-    print("-- Workload Comparisons (direct prototype calls, byte-parity validated) --")
+    print("-- Workload Comparisons (baseline vs benchmark-only cache vs shipped batch, byte-parity validated) --")
     for w in report.workloads {
         let ops = "has=\(w.queryOpCounts["has"] ?? 0) get=\(w.queryOpCounts["get"] ?? 0) len=\(w.queryOpCounts["len"] ?? 0) raw=\(w.queryOpCounts["raw"] ?? 0)"
         print("\n[\(w.id)] \(w.description)")
@@ -975,7 +956,7 @@ let parity = validateParity(workloads: workloads, cacheBudgetBytes: config.cache
 
 // 2. Run isolated phase, route, memory amplification, and workload benchmarks.
 let phases = runPhaseBreakdowns(config: config)
-let routes = runRouteBenchmarksFramed(config: config)
+let routes = runRouteBenchmarks(config: config)
 let memoryAmp = runMemoryAmplificationProbe()
 let workloadReports = runWorkloads(workloads: workloads, config: config)
 

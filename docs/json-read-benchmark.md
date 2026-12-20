@@ -177,6 +177,81 @@ Each unique document is queried once across a 50-query record walk (0% cross-doc
 | `data-cache` | 0 | 40.58 µs | 40.92 µs | 43.29 µs | 109.67 µs | **1.66×** | 210 B | +0 B | 2000/0/0/0 |
 | `batch` | 2 | 41.04 µs | 42.00 µs | 44.42 µs | 109.54 µs | 1.62× | 0 B | +0 B | - |
 
-## Scope for #31
+## Scope & Shipped Implementation (`#31`)
 
-Based on these measurements, #31 should ship **only** the parse-once batch optimization (ordered multi-read contract in `src/json.fab`, typed host method on `FaberAppleHost`, and dynamic `FaberAppleHost.dispatch` case), keeping legacy single-read `apple:json/{has,get,len,raw,quote}` behavior unchanged and without introducing a document cache.
+Based on these measurements, **`#31` shipped only the parse-once batch optimization**:
+
+- **Swift API (`Sources/FaberApple/FaberAppleJSON.swift`):** Added `FaberAppleJSON.QueryOp`, `FaberAppleJSON.Query`, and `FaberAppleJSON.batch(json:queries:)`, sharing internal parse/traverse/serialize helpers with legacy single-read methods. Legacy `has`, `get`, `len`, `raw`, and `quote` behavior is preserved unchanged. No document cache is retained across calls.
+- **Host & route (`Sources/FaberApple/FaberAppleHost.swift`, `src/json.fab`):** Added `answer 'apple:json/batch' (list<string> args) external → list<string>`, the `batch(string json_str, list<string> ops_and_paths) → list<string>` wrapper, `FaberAppleHost.apple_json_batch(_:)`, and dynamic `dispatch` handling for both `apple:json/batch` and `@faberlang/apple:json/batch` (returning native `[String]` via `FaberSermo.readValue([String].self)` with no custom framing).
+- **Malformed openers & per-item misses:** Empty query lists (`[json]`) return `[]` without parsing `json`. Missing JSON string, odd-length `ops_and_paths`, or unknown ops throw `FaberSermoFault(kind: "invalid_argument")` before parsing; wrong opener types throw `FaberSermoFault(kind: "wrong_type")`. Valid ops against invalid JSON or absent paths yield exact per-item miss defaults (`"false"`, `""`, `"0"`, `""`) matching legacy single reads byte-for-byte.
+
+## Shipped Production Results (`#31` Before / After)
+
+Rerun of `./scripta/bench-json --iterations 100 --warmup 15` against the shipped `FaberAppleJSON.batch` and `@faberlang/apple:json/batch` implementation (the `data-cache` row remains a benchmark-only reference prototype and is not shipped).
+
+Environment: `macOS/arm64`, Swift 6 release mode (`-O`), `iterations=100`, `warmup=15`, `cache_budget=256.00 KiB`.
+
+- **Byte parity:** `PASSED` — **5,458** byte-exact query checks across baseline single reads, benchmark-only `data-cache`, and shipped `FaberAppleJSON.batch`.
+- **Unicode NFC/NFD check:** `NFC == NFD` under Swift `String`: `true`; `Data(nfc.utf8) != Data(nfd.utf8)`: `true`; raw UTF-8 output bytes distinct: `true`; naive `String`-keyed cache negative control collided: `true`; shipped `batch` preserved exact bytes across alternating NFC/NFD inputs.
+- **Timed-run checksum gate:** All three variants produced identical FNV-1a output checksums across every timed workload.
+
+### Before vs After (Baseline Single Reads vs Shipped `batch`)
+
+| Workload / Route | Parses/cyc (Before → After) | Before `p50` | After `batch p50` | Speedup (`p50`) | Retained Mem (`batch`) | `phys_delta` (`batch`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hot_repeat` (7.60 KiB, 50 q) | `50 → 1` | 2,446.5 µs | 203.08 µs | **12.05×** | 0 B | +0 B |
+| `cold_unique` (32 never-repeated docs, 1,600 q, 0% reuse) | `1600 → 32` | 71,705.0 µs | 6,516.0 µs | **11.00×** | 0 B | +0 B |
+| `rotating_within_budget` (8 docs, 400 q) | `400 → 8` | 17,758.7 µs | 1,613.6 µs | **11.01×** | 0 B | +0 B |
+| `rotating_over_budget` (64 docs, 3,200 q) | `3200 → 64` | 149,647.5 µs | 19,515.6 µs | **7.67×** | 0 B | +0 B |
+| `large_subtree` (119.85 KiB, 53 q) | `53 → 1` | 55,125.4 µs* | 1,169.0 µs | **47.15×** (`19.04×` min) | 0 B | +0 B |
+| `over_budget_single` (344.26 KiB, 50 q) | `50 → 1` | 134,561.2 µs* | 1,973.7 µs | **68.18×** (`40.75×` min) | 0 B | +0 B |
+| `unicode_equiv` (2 alternating NFC/NFD docs, 105 B, 20 q) | `20 → 2` | 110.42 µs | 65.00 µs | **1.70×** | 0 B | +0 B |
+| `medium_sermo_batch_preencoded` (7.60 KiB, 50 q) | `50 → 1` | 2,379.1 µs | 210.12 µs | **11.32×** | 0 B | — |
+| `medium_sermo_batch_with_encode` (7.60 KiB, 50 q) | `50 → 1` | 2,379.1 µs | 218.83 µs | **10.87×** | 0 B | — |
+| `tiny_sermo_batch_native_x20` (20 B, 40 q) | `40 → 20` | 73.58 µs | 52.83 µs | **1.39×** | 0 B | — |
+
+*\*On the `#31` rerun, `large_subtree` and `over_budget_single` experienced transient host scheduling spikes in the baseline distribution (`min` values were `22,031.6 µs` vs `1,157.0 µs` = `19.04×`, and `75,225.1 µs` vs `1,845.8 µs` = `40.75×`, respectively). In all cases, parse counts dropped strictly from `Q` to `1` per document with `0 B` retained memory.*
+
+### Full `#31` Rerun Measurements
+
+#### Route / Dispatch Overhead (native `[String]` return via `readValue([String].self)`)
+
+| Call Path | Doc Size | q/cyc | Min | p50 | p95 | Max | vs Sermo Baseline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tiny_direct_x20` | 20 B | 40 | 53.75 µs | 55.67 µs | 68.25 µs | 101.62 µs | 1.32× |
+| `tiny_host_dispatch_x20` | 20 B | 40 | 64.42 µs | 66.00 µs | 68.83 µs | 106.83 µs | 1.11× |
+| `tiny_sermo_single_x20` | 20 B | 40 | 71.79 µs | 73.58 µs | 82.79 µs | 88.58 µs | 1.00× |
+| `tiny_sermo_batch_native_x20` | 20 B | 40 | 52.17 µs | 52.83 µs | 55.96 µs | 60.71 µs | **1.39×** |
+| `medium_direct_baseline` | 7.60 KiB | 50 | 1,998.5 µs | 2,289.2 µs | 2,613.7 µs | 2,953.2 µs | 1.04× |
+| `medium_sermo_baseline` | 7.60 KiB | 50 | 2,069.0 µs | 2,379.1 µs | 2,682.8 µs | 2,769.8 µs | 1.00× |
+| `medium_sermo_data_cache_warm` *(ref only)* | 7.60 KiB | 50 | 381.54 µs | 425.58 µs | 534.46 µs | 678.67 µs | 5.59× |
+| `medium_sermo_batch_preencoded` | 7.60 KiB | 50 | 196.88 µs | 210.12 µs | 278.33 µs | 293.46 µs | **11.32×** |
+| `medium_sermo_batch_with_encode` | 7.60 KiB | 50 | 206.71 µs | 218.83 µs | 259.17 µs | 334.92 µs | **10.87×** |
+
+#### Workload Memory & Timing Summary (including `cold_unique` and benchmark-only cache reference)
+
+| Workload | Variant | Parses/cyc | Min | p50 | p95 | Max | Speedup | Acct Mem | `phys_delta` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `hot_repeat` (100 reps) | `baseline` | 50 | 2,133.4 µs | 2,446.5 µs | 2,827.7 µs | 2,936.2 µs | 1.00× | 0 B | +0 B |
+| `hot_repeat` (100 reps) | `data-cache` *(ref)* | 0 | 352.58 µs | 401.00 µs | 511.92 µs | 656.92 µs | 6.10× | 7.60 KiB | +0 B |
+| `hot_repeat` (100 reps) | `batch` *(shipped)* | 1 | 193.75 µs | 203.08 µs | 286.83 µs | 525.33 µs | **12.05×** | 0 B | +0 B |
+| `cold_unique` (16 reps) | `baseline` | 1600 | 68,330.7 µs | 71,705.0 µs | 78,654.2 µs | 78,654.2 µs | 1.00× | 0 B | +0 B |
+| `cold_unique` (16 reps) | `data-cache` *(ref)* | 32 | 13,172.1 µs | 13,518.2 µs | 13,770.4 µs | 13,770.4 µs | 5.30× | 251.49 KiB | +128.00 KiB |
+| `cold_unique` (16 reps) | `batch` *(shipped)* | 32 | 6,016.4 µs | 6,516.0 µs | 7,084.8 µs | 7,084.8 µs | **11.00×** | 0 B | +0 B |
+| `rotating_within_budget` (33 reps) | `baseline` | 400 | 16,725.1 µs | 17,758.7 µs | 18,595.1 µs | 19,208.0 µs | 1.00× | 0 B | +0 B |
+| `rotating_within_budget` (33 reps) | `data-cache` *(ref)* | 0 | 2,746.5 µs | 2,872.8 µs | 3,223.3 µs | 3,233.9 µs | 6.18× | 55.31 KiB | +16.00 KiB |
+| `rotating_within_budget` (33 reps) | `batch` *(shipped)* | 8 | 1,495.9 µs | 1,613.6 µs | 2,024.0 µs | 2,122.1 µs | **11.01×** | 0 B | +0 B |
+| `rotating_over_budget` (16 reps) | `baseline` | 3200 | 141,382.1 µs | 149,647.5 µs | 175,260.3 µs | 175,260.3 µs | 1.00× | 0 B | +0 B |
+| `rotating_over_budget` (16 reps) | `data-cache` *(ref)* | 64 | 31,903.3 µs | 37,474.5 µs | 53,932.1 µs | 53,932.1 µs | 3.99× | 255.80 KiB | +256.00 KiB |
+| `rotating_over_budget` (16 reps) | `batch` *(shipped)* | 64 | 17,405.1 µs | 19,515.6 µs | 21,619.8 µs | 21,619.8 µs | **7.67×** | 0 B | +0 B |
+| `large_subtree` (25 reps) | `baseline` | 53 | 22,031.6 µs | 55,125.4 µs | 112,241.7 µs | 123,418.7 µs | 1.00× | 0 B | +0 B |
+| `large_subtree` (25 reps) | `data-cache` *(ref)* | 0 | 4,968.7 µs | 7,954.5 µs | 27,424.3 µs | 38,204.3 µs | 6.93× | 119.85 KiB | +128.00 KiB |
+| `large_subtree` (25 reps) | `batch` *(shipped)* | 1 | 1,157.0 µs | 1,169.0 µs | 8,716.4 µs | 16,602.5 µs | **47.15×** | 0 B | +0 B |
+| `over_budget_single` (25 reps) | `baseline` | 50 | 75,225.1 µs | 134,561.2 µs | 200,738.2 µs | 346,922.2 µs | 1.00× | 0 B | +0 B |
+| `over_budget_single` (25 reps) | `data-cache` *(ref)* | 50 | 69,463.3 µs | 74,049.9 µs | 83,118.5 µs | 170,253.4 µs | 1.82× | 0 B | +16.00 KiB |
+| `over_budget_single` (25 reps) | `batch` *(shipped)* | 1 | 1,845.8 µs | 1,973.7 µs | 2,866.7 µs | 4,186.9 µs | **68.18×** | 0 B | +0 B |
+| `unicode_equiv` (100 reps) | `baseline` | 20 | 108.04 µs | 110.42 µs | 230.75 µs | 5,955.3 µs | 1.00× | 0 B | +0 B |
+| `unicode_equiv` (100 reps) | `data-cache` *(ref)* | 0 | 65.71 µs | 67.04 µs | 260.71 µs | 1,537.1 µs | 1.65× | 210 B | +0 B |
+| `unicode_equiv` (100 reps) | `batch` *(shipped)* | 2 | 64.08 µs | 65.00 µs | 71.21 µs | 4,418.9 µs | **1.70×** | 0 B | +0 B |
+
+Compared to the `#30` prototype measurements above, the shipped native `[String]` `apple:json/batch` route eliminates custom framing overhead and confirms the same `~11×` speedup on the intended 50-query medium record walk (`10.87×` including caller-side opener packing, `11.32×` pre-encoded), `11.00×` on cold never-repeated documents, and `0 B` retained memory across every workload.
