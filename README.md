@@ -152,10 +152,41 @@ In Xcode, add `https://github.com/faberlang/apple.git` via **File → Add Packag
 ## Verification
 
 ```bash
+# Local convenience mode (skips unavailable SDKs or faber CLI)
 ./scripta/check
+
+# Strict mode with the isolated pinned toolchain pair (no skips allowed)
+./scripta/bootstrap-toolchain --exec -- ./scripta/check --strict
+
+# Strict mode with an explicit faber binary override
+FABER=/path/to/faber ./scripta/check --strict
 ```
 
-Runs `swift test` on macOS, Swift 6 strict-concurrency SDK checks for macOS, iOS (`iphoneos`), and iOS Simulator (`iphonesimulator`), and (when `faber` is installed) `faber check` on `src/*.fab` and `examples/hello-apple` plus `./scripta/host-probe`.
+Both modes reject unknown flags, run inside temporary build paths (leaving the checkout clean), and support the `FABER` environment override:
+
+- **macOS SwiftPM tests** (`swift test` using a temporary `--scratch-path`)
+- **Swift 6 strict-concurrency SDK compiles** for macOS (`macosx`), iOS (`iphoneos`), and iOS Simulator (`iphonesimulator`)
+- **Faber checks & emitter execution** (required in `--strict`; skipped in convenience mode only when `faber` is absent from `PATH`): verifies `faber targets` and the selected Swift emitter plugin's `capabilities` (when external), runs `faber check` on every `src/*.fab` contract and `faber check --package` on `examples/hello-apple` and `examples/hello-ios`, executes `faber test --forbid-only examples/hello-ios` (requiring a nonzero passing inventory with zero failed, blocked, or skipped tests), emits fresh Swift 6 libraries for both examples into temporary directories with declaration/freshness checks and Swift 6 typechecking against `FaberRuntime`, and runs `./scripta/host-probe`.
+
+App builds and iOS Simulator tests remain separately callable rather than running inside `./scripta/check`. Running the Simulator test suite additionally requires Xcode (`xcodebuild`), `xcrun simctl`, an installed iOS Simulator runtime with an available iPhone simulator device, and `python3` (for selecting the simulator UDID from `simctl` JSON output):
+
+```bash
+SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+    if "iOS" not in runtime:
+        continue
+    for d in devices:
+        if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+            print(d["udid"])
+            sys.exit(0)
+sys.exit(1)
+')"
+xcodebuild test \
+  -scheme FaberApple-Package \
+  -destination "platform=iOS Simulator,id=$SIM_ID"
+```
 
 To run the generated host probe directly (or verify negative controls for absent/misrouted bindings):
 
