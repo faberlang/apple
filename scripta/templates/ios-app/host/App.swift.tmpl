@@ -1,0 +1,90 @@
+import SwiftUI
+
+private extension ScenePhase {
+    var faberPhaseToken: String {
+        switch self {
+        case .active:
+            return PHASE_ACTIVE
+        case .inactive:
+            return PHASE_INACTIVE
+        case .background:
+            return PHASE_BACKGROUND
+        @unknown default:
+            return PHASE_UNKNOWN
+        }
+    }
+}
+
+@main
+struct {{SWIFT_NAME}}App: App {
+    @Environment(\.scenePhase) private var scenePhase
+    private let store = {{SWIFT_NAME}}Store.shared
+
+    init() {
+        store.prepare()
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView(store: store)
+        }
+        .onChange(of: scenePhase, initial: true) { _, newPhase in
+            store.handleScenePhase(newPhase.faberPhaseToken)
+        }
+    }
+}
+
+struct ContentView: View {
+    let store: {{SWIFT_NAME}}Store
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !store.lastError.isEmpty {
+                    Section {
+                        Label(store.lastError, systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("error.host")
+                    }
+                }
+
+                Section("State") {
+                    LabeledContent("Phase") {
+                        Text(store.phase)
+                            .font(.subheadline.monospaced())
+                            .accessibilityIdentifier("lifecycle.phase")
+                    }
+
+                    LabeledContent("Count") {
+                        Text("\(store.count)")
+                            .font(.title3.monospacedDigit().bold())
+                            .accessibilityIdentifier("state.count")
+                    }
+
+                    LabeledContent("UI Invalidations") {
+                        Text(store.invalidationSummary)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("events.invalidations")
+                    }
+
+                    HStack(spacing: 12) {
+                        Button("Increment") {
+                            store.increment()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("action.increment")
+
+                        Button("Reset") {
+                            store.resetCount()
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("action.reset")
+                    }
+                }
+            }
+            .navigationTitle({{DISPLAY_NAME_SWIFT}})
+        }
+    }
+}

@@ -1,0 +1,76 @@
++++ toml
+locale = "en"
+
++++ faber
+# Minimal Apple host contracts consumed by {{DISPLAY_NAME}} and implemented by `FaberAppleHost`.
+
+answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
+
+answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
+
+answer 'apple:app/notify_ui' (string topic) external → void
+
+@ public
+class CallBool {
+    let bool ok
+    let bool value
+    let string error_message
+}
+
+@ public
+class CallVoid {
+    let bool ok
+    let string error_message
+}
+
+@ public
+fn subscribe_lifecycle(string name, string callback_route) → CallBool {
+    do {
+        let bool subscribed ← call 'apple:app/subscribe_lifecycle' ([name, callback_route])
+        return CallBool { ok ← true, value ← subscribed, error_message ← "" }
+    }
+    catch err {
+        return CallBool { ok ← false, value ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn unsubscribe_lifecycle(string name) → CallBool {
+    do {
+        let bool removed ← call 'apple:app/unsubscribe_lifecycle' (name)
+        return CallBool { ok ← true, value ← removed, error_message ← "" }
+    }
+    catch err {
+        return CallBool { ok ← false, value ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn notify_ui(string topic) → CallVoid {
+    do {
+        call 'apple:app/notify_ui' (topic)
+        return CallVoid { ok ← true, error_message ← "" }
+    }
+    catch err {
+        return CallVoid { ok ← false, error_message ← "§"(err) }
+    }
+}
+
++++ faber test
+describe "apple lifecycle boundary without host" {
+    test "lifecycle and ui notification routes fail closed with explicit errors" {
+        let CallBool sub ← subscribe_lifecycle({{LIFECYCLE_SUBSCRIPTION_FAB}}, {{LIFECYCLE_ROUTE_FAB}})
+        assert ¬sub.ok
+        assert ¬sub.value
+        assert sub.error_message.length() ≻ 0
+
+        let CallBool unsub ← unsubscribe_lifecycle({{LIFECYCLE_SUBSCRIPTION_FAB}})
+        assert ¬unsub.ok
+        assert ¬unsub.value
+        assert unsub.error_message.length() ≻ 0
+
+        let CallVoid notified ← notify_ui("state")
+        assert ¬notified.ok
+        assert notified.error_message.length() ≻ 0
+    }
+}

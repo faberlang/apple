@@ -1,0 +1,94 @@
+# {{DISPLAY_NAME}}
+
+Minimal Swift 6 and XcodeGen iOS 18+ app powered by Faber and [`faberlang/apple`](https://github.com/faberlang/apple).
+
+| Identity | Value |
+| --- | --- |
+| Display name | `{{DISPLAY_NAME}}` |
+| Swift target / scheme | `{{SWIFT_NAME}}` |
+| Faber package | `{{PACKAGE_NAME}}` |
+| Route namespace | `{{ROUTE_NAMESPACE}}` |
+| Bundle identifier | `{{BUNDLE_ID}}` |
+| Apple dependency | {{APPLE_DEP_SUMMARY}} |
+
+## Architecture
+
+- **`src/apple.fab`**: minimal English host contract (`apple:app/subscribe_lifecycle`, `apple:app/unsubscribe_lifecycle`, `apple:app/notify_ui`) and fail-closed wrappers with co-located `+++ faber test` coverage.
+- **`src/main.fab`**: pure English app state, shared lifecycle callback (`answer 'app:lifecycle'`), and co-located `+++ faber test` cases.
+- **`host/{{SWIFT_NAME}}Store.swift`**: one-time per-process bootstrap (`faberInstallRoutes()` + `installFaberHost(FaberAppleHost(logSubsystem: APP_BUNDLE_ID))`), app-local `@MainActor @Observable` store, and removable token-based `FaberAppleEvents` UI invalidation observer.
+- **`host/{{SWIFT_NAME}}App.swift`**: thin SwiftUI `@main` entry with a single app-level `.onChange(of: scenePhase, initial: true)` observer forwarding real scene phases to `FaberAppleApp.reportLifecyclePhase(_:)`.
+- **`host/project.yml`**: single XcodeGen project spec targeting iOS 18.0 and Swift 6.0 with both `FaberRuntime` and `FaberApple` resolved by SwiftPM dependency and no signing defaults.
+
+## Fast Faber Loop
+
+```bash
+faber check --package .
+faber test --forbid-only .
+```
+
+## Emit & Unsigned Build
+
+```bash
+# Check, test, emit host/GeneratedFaber.swift, run xcodegen, and build for iOS Simulator
+./scripta/build --target simulator
+
+# Build unsigned generic iPhoneOS device bundle
+./scripta/build --target device
+
+# Build both Simulator and device targets
+./scripta/build --target all
+
+# Optional explicit faber binary, configuration, or DerivedData path
+FABER=/path/to/faber ./scripta/build --target simulator --configuration Release --derived-data ./DerivedData
+```
+
+`host/GeneratedFaber.swift`, `host/*.xcodeproj/`, `host/build/`, and `DerivedData/` are gitignored and generated fresh on each build.
+
+### Manual Step-by-Step
+
+```bash
+faber check --package .
+faber test --forbid-only .
+faber emit --package -t swift --library . -o host/GeneratedFaber.swift
+xcodegen generate --spec host/project.yml --project host
+xcodebuild \
+  -project "host/{{SWIFT_NAME}}.xcodeproj" \
+  -scheme "{{SWIFT_NAME}}" \
+  -configuration Debug \
+  -destination "generic/platform=iOS Simulator" \
+  -derivedDataPath "./DerivedData" \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  build
+```
+
+## Optional Runtime Metal Shaders
+
+`host/project.yml` excludes `*.metal`, `**/*.metal`, `Shaders`, and `Shaders/**` from default source discovery so Xcode does **not** invoke `CompileMetalFile`. The default app builds cleanly with no Metal compiler toolchain dependency.
+
+If you later add `.metal` source files compiled at runtime via `MTLDevice.makeLibrary(source:options:)`, keep them excluded from compilation and attach a non-`Resources` folder reference (such as `Shaders/` or `AppAssets/`) to the app target's `resources` build phase:
+
+```yaml
+targets:
+  {{SWIFT_NAME}}:
+    sources:
+      - path: .
+        excludes:
+          # ...existing excludes...
+          - "*.metal"
+          - "**/*.metal"
+          - "Shaders"
+          - "Shaders/**"
+      - path: Shaders
+        type: folder
+        buildPhase: resources
+```
+
+Never name a top-level iOS `.app` bundle folder reference `Resources/`. At the root of an iOS app bundle, `Resources/` conflicts with bundle layout / `InstallCoordination` expectations and can fail install or signing checks.
+
+Load runtime shader source by subdirectory instead:
+
+```swift
+let url = Bundle.main.url(forResource: "kernel", withExtension: "metal", subdirectory: "Shaders")
+```

@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HOST_DIR="$ROOT/host"
+PROJECT_SPEC="$HOST_DIR/project.yml"
+SCHEME={{SWIFT_NAME_SHELL}}
+PRODUCT_NAME={{SWIFT_NAME_SHELL}}
+PROJECT_PATH="$HOST_DIR/${SCHEME}.xcodeproj"
+GENERATED="$HOST_DIR/GeneratedFaber.swift"
+BUNDLE_ID={{BUNDLE_ID_SHELL}}
+
+TARGET="simulator"
+CONFIGURATION="Debug"
+CUSTOM_DESTINATION=""
+DERIVED_DATA="$ROOT/DerivedData"
+SKIP_TESTS=0
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripta/build [options]
+
+Check, test, and emit the Faber package as a Swift 6 library, regenerate the
+XcodeGen project from host/project.yml, and run unsigned iOS builds via
+xcodebuild (no GUI, team, provisioning profile, or physical device required).
+
+Options:
+  --target <simulator|device|all>
+                              Build target(s) (default: simulator)
+  --configuration <Debug|Release>
+                              Xcode build configuration (default: Debug)
+  --destination <dest>        Override xcodebuild -destination (requires
+                              --target simulator or --target device)
+  --bundle-id <id>            Override PRODUCT_BUNDLE_IDENTIFIER
+  --derived-data <path>       DerivedData output path (default: ./DerivedData)
+  --skip-tests                Skip running `faber test --forbid-only`
+  -h, --help                  Show this help text
+
+Environment:
+  FABER                       Path to the faber CLI (default: faber from PATH)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --target)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --target requires a value (simulator, device, or all)" >&2
+                exit 2
+            fi
+            TARGET="$2"
+            shift 2
+            ;;
+        --configuration)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --configuration requires a value (Debug or Release)" >&2
+                exit 2
+            fi
+            CONFIGURATION="$2"
+            shift 2
+            ;;
+        --destination)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --destination requires a value" >&2
+                exit 2
+            fi
+            CUSTOM_DESTINATION="$2"
+            shift 2
+            ;;
+        --bundle-id)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --bundle-id requires a value" >&2
+                exit 2
+            fi
+            BUNDLE_ID="$2"
+            shift 2
+            ;;
+        --derived-data)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --derived-data requires a value" >&2
+                exit 2
+            fi
+            DERIVED_DATA="$2"
+            shift 2
+            ;;
+        --skip-tests)
+            SKIP_TESTS=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown flag '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$TARGET" in
+    simulator|device|all) ;;
+    *)
+        echo "ERROR: unsupported --target '$TARGET' (expected simulator, device, or all)" >&2
+        exit 2
+        ;;
+esac
+
+case "$CONFIGURATION" in
+    Debug|Release) ;;
+    *)
+        echo "ERROR: unsupported --configuration '$CONFIGURATION' (expected Debug or Release)" >&2
+        exit 2
+        ;;
+esac
+
+if [[ -n "$CUSTOM_DESTINATION" && "$TARGET" == "all" ]]; then
+    echo "ERROR: --destination requires --target simulator or --target device" >&2
+    exit 2
+fi
+
+if ! python3 - "$BUNDLE_ID" <<'PY'
+import re, sys
+bundle_id = sys.argv[1]
+if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+", bundle_id):
+    sys.stderr.write(f"ERROR: invalid --bundle-id '{bundle_id}' (expected reverse-DNS identifier)\n")
+    sys.exit(2)
+PY
+then
+    exit 2
+fi
+
+require_cmd() {
+    local cmd="$1"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: required command '$cmd' not found in PATH" >&2
+        exit 1
+    fi
+}
+
+require_cmd xcodegen
+require_cmd xcodebuild
+require_cmd python3
+
+FABER_BIN="${FABER:-$(command -v faber || true)}"
+if [[ -z "$FABER_BIN" || ! -x "$FABER_BIN" ]]; then
+    echo "ERROR: faber CLI not found (set FABER or add faber to PATH)" >&2
+    exit 1
+fi
+
+if [[ ! -f "$PROJECT_SPEC" ]]; then
+    echo "ERROR: XcodeGen spec not found: $PROJECT_SPEC" >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d)"
+cleanup() {
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP"
+}
+trap cleanup EXIT
+
+# Discard any prior generated Swift file before emitting so failures never reuse stale code.
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)' "$GENERATED"
+
+FABER_VERSION="$("$FABER_BIN" --version)"
+echo "==> Checking Faber package with $FABER_BIN ($FABER_VERSION)"
+"$FABER_BIN" check --package "$ROOT"
+
+if [[ "$SKIP_TESTS" -eq 0 ]]; then
+    echo "==> Running co-located Faber tests"
+    "$FABER_BIN" test --forbid-only "$ROOT"
+fi
+
+STAGED_SWIFT="$TMP/GeneratedFaber.swift"
+FRESH_STAMP="$TMP/.fresh-stamp"
+python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text("", encoding="utf-8")' "$FRESH_STAMP"
+
+echo "==> Emitting fresh Swift 6 library"
+"$FABER_BIN" emit --package -t swift --library "$ROOT" -o "$STAGED_SWIFT"
+
+python3 - "$STAGED_SWIFT" "$FRESH_STAMP" "$GENERATED" <<'PY'
+import hashlib
+import os
+import pathlib
+import re
+import shutil
+import sys
+
+staged = pathlib.Path(sys.argv[1])
+stamp = pathlib.Path(sys.argv[2])
+dest = pathlib.Path(sys.argv[3])
+
+if not staged.is_file() or staged.is_symlink():
+    raise SystemExit(f"ERROR: emitted Swift library was not created as a regular file: {staged}")
+
+staged_stat = staged.stat()
+stamp_stat = stamp.stat()
+if staged_stat.st_size == 0:
+    raise SystemExit(f"ERROR: emitted Swift library is empty: {staged}")
+if staged_stat.st_mtime_ns < stamp_stat.st_mtime_ns:
+    raise SystemExit(f"ERROR: emitted Swift library appears stale: {staged}")
+
+raw = staged.read_bytes()
+content = raw.decode("utf-8")
+if not content.strip():
+    raise SystemExit(f"ERROR: emitted Swift library is whitespace-only: {staged}")
+
+required_markers = [
+    "import FaberRuntime",
+    "public protocol FaberHost",
+    "public func faberInstallRoutes()",
+    "public func installFaberHost(_ host: any FaberHost)",
+    "public let APP_BUNDLE_ID",
+    "public func initial_state(",
+]
+missing = [m for m in required_markers if m not in content]
+if missing:
+    raise SystemExit(
+        "ERROR: emitted Swift library missing expected declarations: " + ", ".join(missing)
+    )
+
+if re.search(r"(?m)^\s*@main\b", content) or re.search(r"(?m)^\s*(?:public\s+)?func\s+main\s*\(", content):
+    raise SystemExit("ERROR: emitted Swift library unexpectedly contains an executable entry point")
+
+dest_tmp = dest.parent / f".{dest.name}.{os.getpid()}.tmp"
+try:
+    shutil.copyfile(staged, dest_tmp)
+    os.replace(dest_tmp, dest)
+finally:
+    dest_tmp.unlink(missing_ok=True)
+
+digest = hashlib.sha256(raw).hexdigest()[:12]
+print(f"==> Installed {dest} ({staged_stat.st_size} bytes, sha256={digest})")
+PY
+
+echo "==> Generating Xcode project from $PROJECT_SPEC"
+xcodegen generate --spec "$PROJECT_SPEC" --project "$HOST_DIR"
+
+build_variant() {
+    local label="$1"
+    local destination="$2"
+    local sdk_dir="$3"
+    local app_path="$DERIVED_DATA/Build/Products/${CONFIGURATION}-${sdk_dir}/${PRODUCT_NAME}.app"
+
+    echo "==> Building $SCHEME ($label, $CONFIGURATION, unsigned) for $destination"
+    xcodebuild \
+        -project "$PROJECT_PATH" \
+        -scheme "$SCHEME" \
+        -configuration "$CONFIGURATION" \
+        -destination "$destination" \
+        -derivedDataPath "$DERIVED_DATA" \
+        "PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID" \
+        CODE_SIGNING_ALLOWED=NO \
+        CODE_SIGNING_REQUIRED=NO \
+        CODE_SIGN_IDENTITY="" \
+        build
+
+    if [[ ! -d "$app_path" ]]; then
+        echo "ERROR: expected .app bundle was not produced: $app_path" >&2
+        exit 1
+    fi
+    echo "==> Built $label app: $app_path (bundle=$BUNDLE_ID, scheme=$SCHEME)"
+}
+
+if [[ "$TARGET" == "simulator" || "$TARGET" == "all" ]]; then
+    SIM_DEST="${CUSTOM_DESTINATION:-generic/platform=iOS Simulator}"
+    build_variant "simulator" "$SIM_DEST" "iphonesimulator"
+fi
+
+if [[ "$TARGET" == "device" || "$TARGET" == "all" ]]; then
+    DEV_DEST="${CUSTOM_DESTINATION:-generic/platform=iOS}"
+    build_variant "device" "$DEV_DEST" "iphoneos"
+fi
