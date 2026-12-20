@@ -151,6 +151,30 @@ In Xcode, add `https://github.com/faberlang/apple.git` via **File → Add Packag
 
 ## Verification
 
+Verification is split into three tiers depending on how fast you want feedback versus how much of the Apple stack you want to exercise:
+
+| Tier | Command | What it proves | Prerequisites |
+| --- | --- | --- | --- |
+| **1. Fast Faber loop** | `faber check --package examples/hello-ios && faber test examples/hello-ios` | Type-checks Faber route contracts/modules and runs co-located Faber unit tests in seconds. | `faber` CLI only (no Xcode or Simulator required) |
+| **2. Local strict checks** | `./scripta/bootstrap-toolchain --exec -- ./scripta/check --strict` | Runs macOS SwiftPM tests, Swift 6 strict-concurrency SDK builds (`macosx`, `iphoneos`, `iphonesimulator`), Faber contract/package checks, `hello-ios` Faber tests (`--forbid-only`), fresh Swift library emission for both examples, `./scripta/host-probe`, and `./scripta/hello-ios-probe` with zero skips allowed. | macOS with Xcode SDKs and `python3` (uses isolated pinned toolchain from `scripta/toolchain.lock.json`) |
+| **3. Full Simulator round trip** | `FaberApple-Package` tests, unsigned `iphoneos` build, and `./scripta/smoke-hello-ios-simulator` | Everything in CI: selects an available iOS 18+ Simulator UDID, runs `FaberApple-Package` tests on Simulator, builds the unsigned generic `iphoneos` app bundle, builds/installs the unsigned Simulator app, and runs all unattended `hello-ios` smoke phases (live heartbeat & background/resume timer ownership, add/save/relaunch persistence, and byte-for-byte corrupt-file preservation). | Xcode (`xcodebuild`), `xcrun simctl`, `xcodegen`, `python3`, and an installed iOS 18+ Simulator runtime |
+
+### 1. Fast Faber Loop
+
+Use this loop while iterating on Faber contracts or app logic:
+
+```bash
+# Type-check all route contracts and example packages
+for f in src/*.fab; do faber check "$f"; done
+faber check --package examples/hello-apple
+faber check --package examples/hello-ios
+
+# Run co-located Faber tests
+faber test --forbid-only examples/hello-ios
+```
+
+### 2. Local Strict Checks (No Skips)
+
 ```bash
 # Local convenience mode (skips unavailable SDKs or faber CLI)
 ./scripta/check
@@ -166,27 +190,7 @@ Both modes reject unknown flags, run inside temporary build paths (leaving the c
 
 - **macOS SwiftPM tests** (`swift test` using a temporary `--scratch-path`)
 - **Swift 6 strict-concurrency SDK compiles** for macOS (`macosx`), iOS (`iphoneos`), and iOS Simulator (`iphonesimulator`)
-- **Faber checks & emitter execution** (required in `--strict`; skipped in convenience mode only when `faber` is absent from `PATH`): verifies `faber targets` and the selected Swift emitter plugin's `capabilities` (when external), runs `faber check` on every `src/*.fab` contract and `faber check --package` on `examples/hello-apple` and `examples/hello-ios`, executes `faber test --forbid-only examples/hello-ios` (requiring a nonzero passing inventory with zero failed, blocked, or skipped tests), emits fresh Swift 6 libraries for both examples into temporary directories with declaration/freshness checks and Swift 6 typechecking against `FaberRuntime`, and runs `./scripta/host-probe`.
-
-App builds and iOS Simulator tests remain separately callable rather than running inside `./scripta/check`. Running the Simulator test suite additionally requires Xcode (`xcodebuild`), `xcrun simctl`, an installed iOS Simulator runtime with an available iPhone simulator device, and `python3` (for selecting the simulator UDID from `simctl` JSON output):
-
-```bash
-SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
-import json, sys
-data = json.load(sys.stdin)
-for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
-    if "iOS" not in runtime:
-        continue
-    for d in devices:
-        if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-            print(d["udid"])
-            sys.exit(0)
-sys.exit(1)
-')"
-xcodebuild test \
-  -scheme FaberApple-Package \
-  -destination "platform=iOS Simulator,id=$SIM_ID"
-```
+- **Faber checks & emitter execution** (required in `--strict`; skipped in convenience mode only when `faber` is absent from `PATH`): verifies `faber targets` and the selected Swift emitter plugin's `capabilities` (when external), runs `faber check` on every `src/*.fab` contract and `faber check --package` on `examples/hello-apple` and `examples/hello-ios`, executes `faber test --forbid-only examples/hello-ios` (requiring a nonzero passing inventory with zero failed, blocked, or skipped tests), emits fresh Swift 6 libraries for both examples into temporary directories with declaration/freshness checks and Swift 6 typechecking against `FaberRuntime`, and runs `./scripta/host-probe` and `./scripta/hello-ios-probe`.
 
 To run the generated host probe directly (or verify negative controls for absent/misrouted bindings):
 
@@ -197,6 +201,35 @@ To run the generated host probe directly (or verify negative controls for absent
 ```
 
 See [Tests/HostProbeFixture/README.md](Tests/HostProbeFixture/README.md) for how to add a route case.
+
+### 3. Full iOS Simulator Round Trip (and CI)
+
+Running the full Simulator suite requires Xcode (`xcodebuild`), `xcrun simctl`, `xcodegen`, `python3`, and an installed iOS 18+ Simulator runtime with an available iPhone simulator device. No signing identities, provisioning profiles, or physical devices are required.
+
+```bash
+# Run unit tests for the simulator selector and smoke orchestration (no simulator required)
+python3 -m unittest discover -s scripta/tests -v
+
+# Select an available iOS 18+ Simulator deterministically by UDID (fails if absent)
+SIM_ID="$(./scripta/select-ios-simulator)"
+
+# Run SwiftPM package tests on the selected Simulator
+xcodebuild test \
+  -scheme FaberApple-Package \
+  -destination "platform=iOS Simulator,id=$SIM_ID"
+
+# Build the unsigned generic iPhoneOS reference app
+./scripta/bootstrap-toolchain --exec -- ./scripta/build-hello-ios --target device
+
+# Run the unattended hello-ios Simulator smoke round trip (builds, installs, and verifies all phases)
+./scripta/bootstrap-toolchain --exec -- ./scripta/smoke-hello-ios-simulator \
+  --udid "$SIM_ID" \
+  --artifacts-dir /tmp/hello-ios-smoke
+```
+
+See [examples/hello-ios/README.md](examples/hello-ios/README.md) for details on each smoke phase, negative controls, and artifact paths.
+
+**Apple CI (`.github/workflows/ci.yml`):** On every push and pull request to `main`, the `macos-15` runner provisions the pinned toolchain pair (cached by `scripta/toolchain.lock.json`) and `xcodegen`, prints runner/Xcode/Swift/Python/runtime versions, runs `scripta/tests`, runs `./scripta/check --strict`, selects an iOS 18+ Simulator via `./scripta/select-ios-simulator`, runs `FaberApple-Package` tests with `-resultBundlePath`, builds the unsigned generic iPhoneOS `hello-ios` app, and runs the full `hello-ios` Simulator smoke round trip. On any failure, CI captures diagnostic logs, the `.xcresult` bundle, Simulator runtime/device listings, and screenshots as a workflow artifact (`retention-days: 5`).
 
 ### Pinned Toolchain Bootstrap
 
