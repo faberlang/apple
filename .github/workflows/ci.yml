@@ -45,20 +45,56 @@ jobs:
       - name: Provision and verify pinned Faber toolchain pair
         run: |
           set -euo pipefail
-          ./scripta/bootstrap-toolchain 2>&1 | tee "$CI_ARTIFACTS_DIR/bootstrap-toolchain.log"
+          ./scripta/bootstrap-toolchain --format json > "$CI_ARTIFACTS_DIR/bootstrap-toolchain.json"
+          cat "$CI_ARTIFACTS_DIR/bootstrap-toolchain.json"
+          SHIM_DIR="$RUNNER_TEMP/faber-shim"
+          mkdir -p "$SHIM_DIR"
+          python3 - "$CI_ARTIFACTS_DIR/bootstrap-toolchain.json" "$SHIM_DIR/faber" <<'PY'
+          import json
+          import os
+          import shlex
+          import sys
+
+          report = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          shim_path = sys.argv[2]
+          iso_home = report["isolatedHome"]
+          iso_bin = report["isolatedBin"]
+          content = (
+              "#!/usr/bin/env bash\n"
+              "set -euo pipefail\n"
+              "exec env \\\n"
+              f"  HOME={shlex.quote(iso_home)} \\\n"
+              f"  XDG_CACHE_HOME={shlex.quote(os.path.join(iso_home, '.cache'))} \\\n"
+              f"  XDG_CONFIG_HOME={shlex.quote(os.path.join(iso_home, '.config'))} \\\n"
+              f"  XDG_DATA_HOME={shlex.quote(os.path.join(iso_home, '.local', 'share'))} \\\n"
+              f"  PATH={shlex.quote(iso_bin)}:\"$PATH\" \\\n"
+              f"  FABER={shlex.quote(os.path.join(iso_bin, 'faber'))} \\\n"
+              f"  FABER_EMIT_SWIFT={shlex.quote(os.path.join(iso_bin, 'faber-emit-swift'))} \\\n"
+              f"  {shlex.quote(os.path.join(iso_bin, 'faber'))} \"$@\"\n"
+          )
+          with open(shim_path, "w", encoding="utf-8") as fh:
+              fh.write(content)
+          os.chmod(shim_path, 0o755)
+          PY
+          echo "FABER=$SHIM_DIR/faber" >> "$GITHUB_ENV"
+          "$SHIM_DIR/faber" --version
+          "$SHIM_DIR/faber" targets
 
       - name: Run script unit tests
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           python3 -m unittest discover -s scripta/tests -v 2>&1 | tee "$CI_ARTIFACTS_DIR/scripta-tests.log"
 
       - name: Run strict checks (SwiftPM, all SDKs, Faber tests, emission, probes)
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          ./scripta/bootstrap-toolchain --exec -- ./scripta/check --strict 2>&1 | tee "$CI_ARTIFACTS_DIR/check-strict.log"
+          ./scripta/check --strict 2>&1 | tee "$CI_ARTIFACTS_DIR/check-strict.log"
 
       - name: Select iOS 18+ Simulator UDID
         id: select-sim
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           if ! ./scripta/select-ios-simulator --format json \
@@ -77,6 +113,7 @@ jobs:
           echo "Selected iOS Simulator UDID: $SIM_ID"
 
       - name: Run FaberApple-Package tests on iOS Simulator
+        timeout-minutes: 15
         env:
           SIM_ID: ${{ steps.select-sim.outputs.udid }}
         run: |
@@ -88,17 +125,19 @@ jobs:
             2>&1 | tee "$CI_ARTIFACTS_DIR/xcodebuild-package-tests.log"
 
       - name: Build unsigned generic iPhoneOS hello-ios app
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          ./scripta/bootstrap-toolchain --exec -- ./scripta/build-hello-ios --target device \
+          ./scripta/build-hello-ios --target device \
             2>&1 | tee "$CI_ARTIFACTS_DIR/build-hello-ios-device.log"
 
       - name: Run hello-ios Simulator smoke round trip
+        timeout-minutes: 15
         env:
           SIM_ID: ${{ steps.select-sim.outputs.udid }}
         run: |
           set -euo pipefail
-          ./scripta/bootstrap-toolchain --exec -- ./scripta/smoke-hello-ios-simulator \
+          ./scripta/smoke-hello-ios-simulator \
             --udid "$SIM_ID" \
             --artifacts-dir "$CI_ARTIFACTS_DIR/hello-ios-smoke" \
             2>&1 | tee "$CI_ARTIFACTS_DIR/smoke-hello-ios-simulator.log"
