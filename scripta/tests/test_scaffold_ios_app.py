@@ -244,6 +244,27 @@ class ScaffoldIOSAppTests(unittest.TestCase):
         self.assertIn("Resources/", readme)
         self.assertIn("InstallCoordination", readme)
 
+        # README documents explicit opt-in physical device deployment using generated scheme & bundle ID.
+        self.assertIn(
+            "https://github.com/faberlang/apple/blob/main/docs/ios-device-deployment.md",
+            readme,
+        )
+        self.assertIn("<APPLE_TEAM_ID>", readme)
+        self.assertIn("<DEVICE_ID>", readme)
+        self.assertIn("Debug-iphoneos/PulseMinimal.app", readme)
+        self.assertIn("PRODUCT_BUNDLE_IDENTIFIER=com.example.pulse-minimal", readme)
+        self.assertIn("-allowProvisioningUpdates", readme)
+        self.assertIn("xcrun devicectl device install app", readme)
+        self.assertIn("xcrun devicectl device process launch", readme)
+
+        # Default build script stays unsigned with no provisioning updates or devicectl calls.
+        build_sh = (out_dir / "scripta" / "build").read_text(encoding="utf-8")
+        self.assertIn("CODE_SIGNING_ALLOWED=NO", build_sh)
+        self.assertIn("CODE_SIGNING_REQUIRED=NO", build_sh)
+        self.assertNotIn("-allowProvisioningUpdates", build_sh)
+        self.assertNotIn("DEVELOPMENT_TEAM", build_sh)
+        self.assertNotIn("devicectl", build_sh)
+
         # No FieldPulse / hello-ios leftovers or absolute output/repo paths anywhere.
         for rel, (raw, _) in snapshot_tree(out_dir).items():
             text = raw.decode("utf-8")
