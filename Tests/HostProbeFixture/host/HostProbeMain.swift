@@ -16,12 +16,30 @@ struct RouteProbeExecution {
     let expected: String
     /// Opener value passed to `FaberSermo.open` for direct `FaberAppleHost.dispatch` checks.
     let validOpener: Any?
+    /// Optional per-check setup executed immediately before invoking a dynamic route open.
+    let prepareDynamic: () -> Void
     /// Invoke the generated Faber wrapper function.
     let invokeWrapper: () throws -> String
     /// Invoke the generated Faber-served `answer` route via `FaberSermo.answer`.
     let invokeAnswerRoute: () throws -> String
     /// Read the typed result from a `FaberSermo` conversation opened on the route.
     let readResult: (FaberSermo) throws -> String
+
+    init(
+        expected: String,
+        validOpener: Any?,
+        prepareDynamic: @escaping () -> Void = {},
+        invokeWrapper: @escaping () throws -> String,
+        invokeAnswerRoute: @escaping () throws -> String,
+        readResult: @escaping (FaberSermo) throws -> String
+    ) {
+        self.expected = expected
+        self.validOpener = validOpener
+        self.prepareDynamic = prepareDynamic
+        self.invokeWrapper = invokeWrapper
+        self.invokeAnswerRoute = invokeAnswerRoute
+        self.readResult = readResult
+    }
 }
 
 struct RouteProbeCase {
@@ -78,7 +96,11 @@ struct HostProbeCLI {
 
         func record(_ label: String, _ body: () throws -> Void) {
             FaberSermo.reset()
-            defer { FaberSermo.reset() }
+            FaberAppleApp.resetLifecycle()
+            defer {
+                FaberAppleApp.resetLifecycle()
+                FaberSermo.reset()
+            }
             do {
                 try body()
                 print("PASS [\(label)]")
@@ -132,6 +154,7 @@ struct HostProbeCLI {
             // 4. Isolated dynamic `FaberAppleHost.dispatch` via short `apple:` route name.
             record("\(probeCase.name) :: dynamic-short") {
                 host.install()
+                execution.prepareDynamic()
                 let actual = try execution.readResult(
                     FaberSermo.open(probeCase.shortRoute, opener: execution.validOpener)
                 )
@@ -141,6 +164,7 @@ struct HostProbeCLI {
             // 5. Isolated dynamic `FaberAppleHost.dispatch` via canonical `@faberlang/apple:` route name.
             record("\(probeCase.name) :: dynamic-canonical") {
                 host.install()
+                execution.prepareDynamic()
                 let actual = try execution.readResult(
                     FaberSermo.open(probeCase.canonicalRoute, opener: execution.validOpener)
                 )
@@ -196,6 +220,12 @@ struct HostProbeCLI {
 
         if selectedCases.contains(where: { $0.name == "apple:fs/read_text_checked" }) {
             verifyReadTextCheckedMatrix(context: context, record: record)
+        }
+
+        if selectedCases.contains(where: {
+            $0.name == "apple:app/subscribe_lifecycle" || $0.name == "apple:app/unsubscribe_lifecycle"
+        }) {
+            verifyLifecycleCallbackMatrix(context: context, record: record)
         }
 
         if failed > 0 {
@@ -275,6 +305,73 @@ struct HostProbeCLI {
                         },
                         readResult: { sermo in
                             try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:app/subscribe_lifecycle",
+                shortRoute: "apple:app/subscribe_lifecycle",
+                canonicalRoute: "@faberlang/apple:app/subscribe_lifecycle",
+                answerRoute: "@faberlang/apple-host-probe:subscribe_lifecycle",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let subName = "probe.lifecycle.sub"
+                    let cbRoute = "@faberlang/apple-host-probe:lifecycle_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: [subName, cbRoute],
+                        invokeWrapper: {
+                            String(probe_subscribe_lifecycle(name: subName, callback_route: cbRoute))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:subscribe_lifecycle",
+                                opener: [subName, cbRoute]
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:app/unsubscribe_lifecycle",
+                shortRoute: "apple:app/unsubscribe_lifecycle",
+                canonicalRoute: "@faberlang/apple:app/unsubscribe_lifecycle",
+                answerRoute: "@faberlang/apple-host-probe:unsubscribe_lifecycle",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let subName = "probe.lifecycle.unsub"
+                    let cbRoute = "@faberlang/apple-host-probe:lifecycle_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: subName,
+                        prepareDynamic: {
+                            _ = FaberAppleApp.subscribeLifecycle(name: subName, callbackRoute: cbRoute)
+                        },
+                        invokeWrapper: {
+                            _ = FaberAppleApp.subscribeLifecycle(name: subName, callbackRoute: cbRoute)
+                            return String(probe_unsubscribe_lifecycle(name: subName))
+                        },
+                        invokeAnswerRoute: {
+                            _ = FaberAppleApp.subscribeLifecycle(name: subName, callbackRoute: cbRoute)
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:unsubscribe_lifecycle",
+                                opener: subName
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
                         }
                     )
                 }
@@ -411,6 +508,122 @@ struct HostProbeCLI {
             try expect(!reason.isEmpty, "no-host fallback error reason must be non-empty")
             try expect(fallback != "missing", "no-host fallback must never return missing")
             try expect(!fallback.hasPrefix("ok\n"), "no-host fallback must never return ok")
+        }
+    }
+
+    private static func verifyLifecycleCallbackMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class PhaseCapture: @unchecked Sendable {
+            var events: [String] = []
+            var allOnMain = true
+        }
+
+        record("apple:app/lifecycle :: matrix-generated-callbacks-and-malformed") {
+            let v1 = PhaseCapture()
+            let v2 = PhaseCapture()
+
+            faberInstallRoutes()
+            installFaberHost(context.host)
+            FaberSermo.registerRoute("@test/probe:lc_v1") { opener in
+                v1.allOnMain = v1.allOnMain && Thread.isMainThread
+                v1.events.append((opener as? String) ?? "")
+                return nil
+            }
+            FaberSermo.registerRoute("@test/probe:lc_v2") { opener in
+                v2.allOnMain = v2.allOnMain && Thread.isMainThread
+                v2.events.append((opener as? String) ?? "")
+                return nil
+            }
+
+            // Initial inactive delivered immediately on subscribe via generated FaberHost call.
+            try expect(FaberAppleApp.reportLifecyclePhase("inactive"), "expected inactive transition")
+            try expect(probe_subscribe_lifecycle(name: "main", callback_route: "@test/probe:lc_v1"), "subscribe must succeed")
+            try expectEqual(v1.events.joined(separator: ","), "inactive")
+            try expect(v1.allOnMain, "callback must run on main thread")
+
+            // Duplicate inactive and unknown phase emit no callbacks.
+            try expect(!FaberAppleApp.reportLifecyclePhase("inactive"), "duplicate inactive ignored")
+            try expect(!FaberAppleApp.reportLifecyclePhase("suspended"), "unknown token ignored")
+            try expectEqual(v1.events.joined(separator: ","), "inactive")
+
+            // Pause/resume sequence.
+            try expect(FaberAppleApp.reportLifecyclePhase("active"), "expected active transition")
+            try expect(FaberAppleApp.reportLifecyclePhase("background"), "expected background transition")
+            try expect(!FaberAppleApp.reportLifecyclePhase("background"), "duplicate background ignored")
+            try expectEqual(v1.events.joined(separator: ","), "inactive,active,background")
+
+            // Replace subscription via generated call: new route receives current background, old stops.
+            try expect(probe_subscribe_lifecycle(name: "main", callback_route: "@test/probe:lc_v2"), "replace must succeed")
+            try expectEqual(v2.events.joined(separator: ","), "background")
+            try expect(FaberAppleApp.reportLifecyclePhase("active"), "resume after replace")
+            try expectEqual(v1.events.joined(separator: ","), "inactive,active,background")
+            try expectEqual(v2.events.joined(separator: ","), "background,active")
+
+            // Unsubscribe returns true once, false on repeat, and stops delivery.
+            try expect(probe_unsubscribe_lifecycle(name: "main"), "unsubscribe must succeed")
+            try expect(!probe_unsubscribe_lifecycle(name: "main"), "second unsubscribe must return false")
+            try expect(FaberAppleApp.reportLifecyclePhase("inactive"), "transition after unsubscribe")
+            try expectEqual(v2.events.joined(separator: ","), "background,active")
+
+            // Empty/whitespace inputs fail closed returning false.
+            try expect(!probe_subscribe_lifecycle(name: "", callback_route: "@test/probe:lc_v1"), "empty name rejected")
+            try expect(!probe_subscribe_lifecycle(name: "   ", callback_route: "@test/probe:lc_v1"), "blank name rejected")
+            try expect(!probe_subscribe_lifecycle(name: "main", callback_route: "  "), "blank route rejected")
+            try expect(!probe_unsubscribe_lifecycle(name: "  "), "blank unsubscribe rejected")
+
+            // Malformed list arity on generated FaberHost binding throws invalid_argument.
+            for badArgs in [[], ["only-name"]] {
+                try expectFault(kind: "invalid_argument") {
+                    _ = try FaberSermo.open("@faberlang/apple:app/subscribe_lifecycle", opener: badArgs).readBool()
+                }
+            }
+            try expectFault(kind: "wrong_type") {
+                _ = try FaberSermo.open("@faberlang/apple:app/subscribe_lifecycle", opener: nil).readBool()
+            }
+            try expectFault(kind: "wrong_type") {
+                _ = try FaberSermo.open("@faberlang/apple:app/unsubscribe_lifecycle", opener: nil).readBool()
+            }
+        }
+
+        record("apple:app/lifecycle :: matrix-dynamic-short-and-canonical") {
+            let cap = PhaseCapture()
+            context.host.install()
+            FaberSermo.registerRoute("@test/probe:dyn_lc") { opener in
+                cap.allOnMain = cap.allOnMain && Thread.isMainThread
+                cap.events.append((opener as? String) ?? "")
+                return nil
+            }
+
+            try expect(FaberAppleApp.reportLifecyclePhase("background"), "pre-report background")
+            for pair in [
+                (sub: "apple:app/subscribe_lifecycle", unsub: "apple:app/unsubscribe_lifecycle", name: "dyn-short"),
+                (sub: "@faberlang/apple:app/subscribe_lifecycle", unsub: "@faberlang/apple:app/unsubscribe_lifecycle", name: "dyn-canon"),
+            ] {
+                cap.events.removeAll()
+                let subOK = try FaberSermo.open(pair.sub, opener: [pair.name, "@test/probe:dyn_lc"]).readBool()
+                try expect(subOK, "\(pair.sub) must return true")
+                try expectEqual(cap.events.joined(separator: ","), "background")
+                try expect(cap.allOnMain, "\(pair.sub) callback must run on main thread")
+
+                for badArgs in [[], ["only-name"]] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(pair.sub, opener: badArgs).readBool()
+                    }
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(pair.sub, opener: nil).readBool()
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(pair.unsub, opener: nil).readBool()
+                }
+
+                let unsubOK = try FaberSermo.open(pair.unsub, opener: pair.name).readBool()
+                try expect(unsubOK, "\(pair.unsub) must return true")
+                let unsubAgain = try FaberSermo.open(pair.unsub, opener: pair.name).readBool()
+                try expect(!unsubAgain, "\(pair.unsub) repeat must return false")
+            }
         }
     }
 }

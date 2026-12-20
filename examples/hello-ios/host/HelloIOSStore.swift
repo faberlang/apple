@@ -39,18 +39,26 @@ final class HelloIOSProcessBootstrap {
     }
 }
 
-/// Thread-safe holder for a single `FaberAppleEvents` UI invalidation token.
+/// Thread-safe holder for a single `FaberAppleEvents` UI invalidation token and optional
+/// shared lifecycle subscription name.
 ///
-/// Removes only its own token on explicit `take()`/`teardown()` or if the owning store
+/// Removes only its own token/subscription on explicit `teardown()` or if the owning store
 /// is released without explicit teardown. Safe to access from Swift 6 nonisolated `deinit`.
 private final class ObserverTokenBox: @unchecked Sendable {
     private let lock = NSLock()
     private var token: UUID?
+    private var lifecycleSubscription: String?
 
     var current: UUID? {
         lock.lock()
         defer { lock.unlock() }
         return token
+    }
+
+    var currentLifecycleSubscription: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lifecycleSubscription
     }
 
     func store(_ newToken: UUID) -> UUID? {
@@ -61,6 +69,12 @@ private final class ObserverTokenBox: @unchecked Sendable {
         return previous
     }
 
+    func setLifecycleSubscription(_ name: String?) {
+        lock.lock()
+        lifecycleSubscription = name
+        lock.unlock()
+    }
+
     func take() -> UUID? {
         lock.lock()
         defer { lock.unlock() }
@@ -69,9 +83,20 @@ private final class ObserverTokenBox: @unchecked Sendable {
         return existing
     }
 
+    func takeLifecycleSubscription() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let existing = lifecycleSubscription
+        lifecycleSubscription = nil
+        return existing
+    }
+
     deinit {
         if let existing = take() {
             FaberAppleEvents.removeUIInvalidationObserver(existing)
+        }
+        if let name = takeLifecycleSubscription() {
+            _ = Apple.unsubscribe_lifecycle(name)
         }
     }
 }
@@ -126,6 +151,7 @@ final class HelloIOSStore {
     var storagePath: String { snapshot?.storage_path ?? "" }
     var isObserving: Bool { observerToken.current != nil }
     var activeObserverToken: UUID? { observerToken.current }
+    var isLifecycleSubscribed: Bool { observerToken.currentLifecycleSubscription != nil }
 
     var timerStatusSummary: String {
         if timerRunning {
@@ -167,36 +193,41 @@ final class HelloIOSStore {
     /// Register this store's single token-based UI invalidation observer if not already active.
     func startObserving() {
         bootstrap.installIfNeeded()
-        guard observerToken.current == nil else { return }
-        let token = FaberAppleEvents.addUIInvalidationObserver { [weak self] topic in
-            self?.handleInvalidation(topic: topic)
+        if observerToken.current == nil {
+            let token = FaberAppleEvents.addUIInvalidationObserver { [weak self] topic in
+                self?.handleInvalidation(topic: topic)
+            }
+            if let previous = observerToken.store(token) {
+                FaberAppleEvents.removeUIInvalidationObserver(previous)
+            }
         }
-        if let previous = observerToken.store(token) {
-            FaberAppleEvents.removeUIInvalidationObserver(previous)
+        if session != nil {
+            ensureLifecycleSubscription()
         }
     }
 
-    /// Explicitly detach only this store's UI invalidation observer token.
+    /// Explicitly detach only this store's UI invalidation observer token and lifecycle subscription.
     /// Does not reset `FaberSermo` or disturb any other registered observers.
     func teardown() {
-        guard let token = observerToken.take() else { return }
-        FaberAppleEvents.removeUIInvalidationObserver(token)
+        if let token = observerToken.take() {
+            FaberAppleEvents.removeUIInvalidationObserver(token)
+        }
+        if observerToken.takeLifecycleSubscription() != nil {
+            _ = unsubscribe_app_lifecycle()
+        }
     }
 
-    /// Deliver the real initial or updated SwiftUI `scenePhase` token to generated Faber.
+    /// Deliver the real initial or updated SwiftUI `scenePhase` token through the shared
+    /// `FaberAppleApp` lifecycle contract to generated Faber.
     func handleScenePhase(_ rawPhase: String) {
         prepare()
         phaseDeliveryCount += 1
-        if let current = session {
-            session = session_phase(session: current, phase: rawPhase)
-        } else {
+        if session == nil {
             sessionStartCount += 1
-            if heartbeatIntervalMs == DEFAULT_HEARTBEAT_MS {
-                session = bootstrap_app(initial_phase: rawPhase)
-            } else {
-                session = load_session(initial_phase: rawPhase, interval_ms: heartbeatIntervalMs)
-            }
+            session = open_session(interval_ms: heartbeatIntervalMs)
+            ensureLifecycleSubscription()
         }
+        _ = FaberAppleApp.reportLifecyclePhase(rawPhase)
         refreshSnapshot()
     }
 
@@ -240,9 +271,20 @@ final class HelloIOSStore {
         #endif
     }
 
+    private func ensureLifecycleSubscription() {
+        guard observerToken.currentLifecycleSubscription == nil else { return }
+        let result = subscribe_app_lifecycle()
+        if result.ok && result.value {
+            observerToken.setLifecycleSubscription(LIFECYCLE_SUBSCRIPTION_NAME)
+        }
+    }
+
     private func handleInvalidation(topic: String) {
         invalidationCount += 1
         lastInvalidationTopic = topic
+        if topic == "phase", let current = session {
+            session = sync_session_lifecycle(session: current)
+        }
         refreshSnapshot()
     }
 }

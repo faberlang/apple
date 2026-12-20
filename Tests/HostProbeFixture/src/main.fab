@@ -21,3 +21,24 @@ fn probe_read_text_checked(string path) → string {
 answer 'probe:read_text_checked' (string path) → string {
     return probe_read_text_checked(path)
 }
+
+@ public
+fn probe_subscribe_lifecycle(string name, string callback_route) → bool {
+    return apple.subscribe_lifecycle(name, callback_route)
+}
+
+answer 'probe:subscribe_lifecycle' (list<string> args) → bool {
+    if args.length() ≺ 2 {
+        return false
+    }
+    return probe_subscribe_lifecycle(args[0], args[1])
+}
+
+@ public
+fn probe_unsubscribe_lifecycle(string name) → bool {
+    return apple.unsubscribe_lifecycle(name)
+}
+
+answer 'probe:unsubscribe_lifecycle' (string name) → bool {
+    return probe_unsubscribe_lifecycle(name)
+}

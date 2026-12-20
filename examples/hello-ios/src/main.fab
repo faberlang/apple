@@ -19,7 +19,19 @@ const string NOTES_FILENAME = "notes.v1"
 const string TICK_ROUTE = "@faberlang/hello-ios:tick"
 
 @ public
+const string LIFECYCLE_ROUTE = "@faberlang/hello-ios:lifecycle"
+
+@ public
+const string LIFECYCLE_SUBSCRIPTION_NAME = "hello-ios.lifecycle"
+
+@ public
 const string LIFECYCLE_KEY = "hello_ios.lifecycle"
+
+@ public
+const string LIFECYCLE_INTERVAL_KEY = "hello_ios.lifecycle_interval"
+
+@ public
+const string LIFECYCLE_ERROR_KEY = "hello_ios.lifecycle_error"
 
 @ public
 const int DEFAULT_HEARTBEAT_MS = 1000
@@ -200,6 +212,34 @@ fn write_live_lifecycle(models.LifecycleState lc) → apple.CallVoid {
     return apple.defaults_set_string(LIFECYCLE_KEY, encode_lifecycle(lc))
 }
 
+fn write_lifecycle_interval(int interval_ms) → apple.CallVoid {
+    return apple.defaults_set_string(LIFECYCLE_INTERVAL_KEY, "§"(interval_ms))
+}
+
+fn read_lifecycle_interval() → int {
+    let apple.CallString res ← apple.defaults_get_string(LIFECYCLE_INTERVAL_KEY)
+    if ¬ res.ok {
+        return DEFAULT_HEARTBEAT_MS
+    }
+    let IntDecode decoded ← parse_non_neg_int(res.value)
+    if ¬ decoded.ok or decoded.value ≼ 0 {
+        return DEFAULT_HEARTBEAT_MS
+    }
+    return decoded.value
+}
+
+fn write_lifecycle_error(string err) → apple.CallVoid {
+    return apple.defaults_set_string(LIFECYCLE_ERROR_KEY, err)
+}
+
+fn read_lifecycle_error() → string {
+    let apple.CallString res ← apple.defaults_get_string(LIFECYCLE_ERROR_KEY)
+    if ¬ res.ok {
+        return ""
+    }
+    return res.value
+}
+
 fn read_tick_lifecycle() → LifecycleDecode {
     let apple.CallString res ← apple.defaults_get_string(LIFECYCLE_KEY)
     if ¬ res.ok {
@@ -366,6 +406,55 @@ fn apply_transition_effects(models.PhaseTransition trans, string current_path, i
 
 # --- Host-connected session operations (primary Swift entrypoints) ---
 @ public
+fn subscribe_app_lifecycle() → apple.CallBool {
+    return apple.subscribe_lifecycle(LIFECYCLE_SUBSCRIPTION_NAME, LIFECYCLE_ROUTE)
+}
+
+@ public
+fn unsubscribe_app_lifecycle() → apple.CallBool {
+    return apple.unsubscribe_lifecycle(LIFECYCLE_SUBSCRIPTION_NAME)
+}
+
+@ public
+fn open_session(int interval_ms) → AppSession {
+    let int interval ← effective_interval(interval_ms)
+    let StoragePath path_res ← resolve_storage_path()
+    let models.StoreState loaded_store ← load_store_from_path(path_res)
+    let models.LifecycleState initial_lc ← lifecycle.new_lifecycle()
+    mut string err ← when path_res.ok then "" else path_res.error_message
+    err ← persist_lifecycle_error(err, initial_lc)
+    let apple.CallVoid interval_saved ← write_lifecycle_interval(interval)
+    if ¬ interval_saved.ok {
+        err ← join_error(err, format_host_error("defaults_set_string", interval_saved.error_message))
+    }
+    let apple.CallVoid err_cleared ← write_lifecycle_error("")
+    if ¬ err_cleared.ok {
+        err ← join_error(err, format_host_error("defaults_set_string", err_cleared.error_message))
+    }
+    err ← notify_error(err, "load")
+    let models.AppState next_app ← models.AppState { store ← loaded_store, lifecycle ← initial_lc }
+    return AppSession { app ← next_app, storage_path ← path_res.path, host_error ← err, timer_interval_ms ← interval }
+}
+
+@ public
+fn sync_session_lifecycle(AppSession session) → AppSession {
+    let models.LifecycleState live ← sync_lifecycle(session.app.lifecycle)
+    let string lc_err ← read_lifecycle_error()
+    let bool entering_background ← live.phase ≡ models.PHASE_BACKGROUND and session.app.lifecycle.phase ≢ models.PHASE_BACKGROUND
+    let models.SaveIntent flush ← when entering_background then store.background_save_intent(session.app.store) else models.SaveIntent { requested ← false, revision ← session.app.store.revision, payload ← "" }
+    let PersistResult saved ← persist_intent(session.app.store, flush, session.storage_path)
+    mut string err ← session.host_error
+    if saved.attempted {
+        err ← saved.error_message
+    }
+    if lc_err.length() ≻ 0 {
+        err ← when saved.attempted then join_error(err, lc_err) else lc_err
+    }
+    let models.AppState next_app ← models.AppState { store ← saved.store, lifecycle ← live }
+    return AppSession { app ← next_app, storage_path ← saved.storage_path, host_error ← err, timer_interval_ms ← session.timer_interval_ms }
+}
+
+@ public
 fn load_session(string initial_phase, int interval_ms) → AppSession {
     let int interval ← effective_interval(interval_ms)
     let StoragePath path_res ← resolve_storage_path()
@@ -442,6 +531,22 @@ fn session_snapshot(AppSession session) → AppSnapshot {
     let models.StoreState s ← synced.app.store
     let models.LifecycleState lc ← synced.app.lifecycle
     return AppSnapshot { load_state ← s.load_state, notes ← s.notes, note_count ← s.notes.length(), dirty ← s.dirty, revision ← s.revision, last_saved_revision ← s.last_saved_revision, load_error ← s.load_error, save_error ← s.save_error, host_error ← synced.host_error, is_protected ← models.is_protected(s), can_edit ← models.can_edit(s), phase ← lc.phase, timer_running ← lc.timer_running, timer_generation ← lc.timer_generation, active_timer_name ← lc.active_timer_name, tick_count ← lc.tick_count, storage_path ← synced.storage_path }
+}
+
+# --- Registered Host -> Faber lifecycle callback answer ---
+answer 'app:lifecycle' (string phase) → bool {
+    let LifecycleDecode decoded ← read_tick_lifecycle()
+    let models.LifecycleState current_lc ← when decoded.ok then decoded.value else lifecycle.new_lifecycle()
+    let models.AppState current ← models.AppState { store ← store.new_store(), lifecycle ← current_lc }
+    let models.PhaseTransition trans ← lifecycle.apply_phase(current, phase)
+    if models.parse_scene_phase(phase) ≡ models.PHASE_UNKNOWN or is_noop_transition(current_lc, trans) {
+        return false
+    }
+    let int interval ← read_lifecycle_interval()
+    let TimerEffectResult timer_res ← execute_timer_actions(trans.state.lifecycle, trans.actions, interval)
+    let apple.CallVoid ? ← write_lifecycle_error(timer_res.error_message)
+    let apple.CallVoid ? ← apple.notify_ui("phase")
+    return true
 }
 
 # --- Registered Host -> Faber timer callback answer ---
@@ -542,6 +647,7 @@ fn receive_tick(models.AppState state, string timer_name) → models.TickResult 
 }
 
 +++ faber test
+import from "./apple"
 import from "./lifecycle"
 import from "./models"
 
@@ -728,5 +834,17 @@ describe "effect boundary with unavailable routes" {
         assert valid.value.timer_generation ≡ 2
         assert valid.value.active_timer_name ≡ "heartbeat-2"
         assert valid.value.tick_count ≡ 7
+    }
+
+    test "lifecycle subscription wrappers fail closed without host" {
+        let apple.CallBool sub ← subscribe_app_lifecycle()
+        assert ¬sub.ok
+        assert ¬sub.value
+        assert sub.error_message.length() ≻ 0
+
+        let apple.CallBool unsub ← unsubscribe_app_lifecycle()
+        assert ¬unsub.ok
+        assert ¬unsub.value
+        assert unsub.error_message.length() ≻ 0
     }
 }

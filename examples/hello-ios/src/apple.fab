@@ -16,6 +16,10 @@ answer 'apple:app/stop_timer' (string name) external → void
 
 answer 'apple:app/notify_ui' (string topic) external → void
 
+answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
+
+answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
+
 answer 'apple:defaults/get_string' (string key) external → string
 
 answer 'apple:defaults/set_string' (list<string> args) external → void
@@ -107,6 +111,28 @@ fn notify_ui(string topic) → CallVoid {
 }
 
 @ public
+fn subscribe_lifecycle(string name, string callback_route) → CallBool {
+    do {
+        let bool subscribed ← call 'apple:app/subscribe_lifecycle' ([name, callback_route])
+        return CallBool { ok ← true, value ← subscribed, error_message ← "" }
+    }
+    catch err {
+        return CallBool { ok ← false, value ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn unsubscribe_lifecycle(string name) → CallBool {
+    do {
+        let bool removed ← call 'apple:app/unsubscribe_lifecycle' (name)
+        return CallBool { ok ← true, value ← removed, error_message ← "" }
+    }
+    catch err {
+        return CallBool { ok ← false, value ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
 fn defaults_get_string(string key) → CallString {
     do {
         let string val ← call 'apple:defaults/get_string' (key)
@@ -163,6 +189,16 @@ describe "apple boundary without host" {
         let CallVoid notified ← notify_ui("state")
         assert ¬notified.ok
         assert notified.error_message.length() ≻ 0
+
+        let CallBool subscribed ← subscribe_lifecycle("hello-ios.lifecycle", "@faberlang/hello-ios:lifecycle")
+        assert ¬subscribed.ok
+        assert ¬subscribed.value
+        assert subscribed.error_message.length() ≻ 0
+
+        let CallBool unsubscribed ← unsubscribe_lifecycle("hello-ios.lifecycle")
+        assert ¬unsubscribed.ok
+        assert ¬unsubscribed.value
+        assert unsubscribed.error_message.length() ≻ 0
     }
 
     test "defaults routes fail closed with explicit errors" {

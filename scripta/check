@@ -389,6 +389,10 @@ else
         "public protocol FaberHost" \
         "public func faberInstallRoutes()" \
         "public func installFaberHost(_ host: any FaberHost)" \
+        "public func subscribe_app_lifecycle(" \
+        "public func unsubscribe_app_lifecycle(" \
+        "public func open_session(" \
+        "public func sync_session_lifecycle(" \
         "public func load_session(" \
         "public func bootstrap_app(" \
         "public func reload_session(" \

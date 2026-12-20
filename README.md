@@ -15,7 +15,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
   - `apple:http/*`: asynchronous `URLSession` HTTP client with cancellation (`request`, `cancel`)
   - `apple:ws/*`: persistent bidirectional `URLSessionWebSocketTask` client (`connect`, `send`, `ping`, `close`, `state`)
-  - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`), and SwiftUI state invalidation (`notify_ui`)
+  - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), shared lifecycle subscriptions (`subscribe_lifecycle`, `unsubscribe_lifecycle`), Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`), and SwiftUI state invalidation (`notify_ui`)
   - `apple:notify/*`: `UNUserNotificationCenter` authorization, local notification posting with click callbacks, and removal (`request_auth`, `is_allowed`, `post`, `remove`)
   - `apple:macos/menubar/*`: `NSStatusItem` button (`set_button`), declarative JSON `NSMenu` with click/open callbacks (`set_menu`), and `remove`
   - `apple:macos/window/*`: native `NSWindow` / floating utility & HUD `NSPanel` with `WKWebView` (JS→Faber `window.webkit.messageHandlers.faber.postMessage`) or native text mode (`open`, `set_content`, `set_title`, `set_frame`, `show`, `hide`, `close`, `is_visible`)
@@ -46,6 +46,43 @@ FaberAppleApp.run(
     terminateRoute: "@example/myapp:terminate"
 )
 ```
+
+## Shared Lifecycle Callbacks (`apple:app/subscribe_lifecycle`, `apple:app/unsubscribe_lifecycle`)
+
+Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** via `src/app.fab`, `FaberAppleApp`, `FaberAppleEvents`, and `FaberAppleHost` (both short `apple:app/...` and canonical `@faberlang/apple:app/...` names).
+
+| Route | Opener payload | Return | Faber wrapper (`src/app.fab`) |
+| --- | --- | --- | --- |
+| `apple:app/subscribe_lifecycle` | `[name, callback_route]` (`list<string>`) | `bool` | `subscribe_lifecycle(string name, string callback_route) → bool` |
+| `apple:app/unsubscribe_lifecycle` | `name` (`string`) | `bool` | `unsubscribe_lifecycle(string name) → bool` |
+
+- **Callback payload & threading:** Registered `answer` routes receive the exact lowercase phase string `"active"`, `"inactive"`, or `"background"` as their string opener, delivered serially on `@MainActor` through `FaberAppleEvents.dispatch`. Faults thrown by a callback route are logged via `FaberAppleOS.log` without crashing the host.
+- **Initial delivery & deduplication:** Subscribing before the application shell reports a real phase registers silently (no synthetic `"active"` is emitted). Subscribing or replacing a subscription after a phase has been reported immediately delivers the current aggregate phase as the initial event. Duplicate consecutive phase reports are suppressed.
+- **Replacement, removal, & late events:** Re-subscribing with the same trimmed `name` replaces the route and invalidates the previous token; unsubscribing removes it and returns `true` once (`false` if absent or blank). Late or out-of-order queued deliveries for replaced, removed, reset, or superseded sequences are dropped on `@MainActor` before invoking `FaberSermo.answer`.
+- **Failure behavior:** Wrong opener types throw `FaberSermoFault(kind: "wrong_type")`; lists with fewer than two elements throw `FaberSermoFault(kind: "invalid_argument")`; blank/whitespace `name` or `callback_route` returns `false` without mutating existing subscriptions. With no host installed, the `src/app.fab` wrappers fall back to `false` and direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")`. Unknown tokens passed to `FaberAppleApp.reportLifecyclePhase(_:)` return `false` and are ignored.
+
+### SwiftUI & macOS Integration
+
+- **SwiftUI (iOS, macOS, tvOS, watchOS, visionOS):** Attach a single app-level `.onChange(of: scenePhase, initial: true)` observer on your root `Scene` and forward the real `"active"`, `"inactive"`, or `"background"` token to `FaberAppleApp.reportLifecyclePhase(_:)`. Do not create duplicate observers or synthesize `"active"` on launch.
+- **macOS AppKit (`FaberAppleApp.run`):** `applicationDidFinishLaunching` and `applicationWillTerminate` continue dispatching `launchRoute` and `terminateRoute` unchanged, while `applicationDidBecomeActive`, `applicationDidResignActive`, and `applicationDidHide` forward `.active`, `.inactive`, and `.background` to `FaberAppleApp.reportLifecyclePhase(_:)`.
+
+### Reconciling `apple:ws/state` on Resume
+
+Mobile OSes can suspend and drop background WebSocket connections without delivering a timely close frame before suspension. A socket-using app should track desired connection IDs in Faber, subscribe via `apple:app/subscribe_lifecycle`, and on `"active"` check `apple:ws/state` for each desired socket:
+
+```faber
+answer 'app:lifecycle' (string phase) → bool {
+    if phase ≡ "active" {
+        let string current ← ws.state("stream")
+        if current ≡ "closed" or current ≡ "none" {
+            let bool ? ← ws.connect("stream", "wss://example.com/ws", "", "@owner/app:ws_msg", "@owner/app:ws_state")
+        }
+    }
+    return true
+}
+```
+
+Connections reporting `"open"` or `"connecting"` are left untouched; any connection dropped while suspended (`"closed"` or `"none"`) is reconnected once on resume.
 
 ## Checked File Reads (`apple:fs/read_text_checked`)
 

@@ -14,6 +14,8 @@ answer 'apple:app/stop_timer' (string name) external → void
 answer 'apple:app/launch_at_login_status' () external → string
 answer 'apple:app/set_launch_at_login' (bool enabled) external → bool
 answer 'apple:app/notify_ui' (string topic) external → void
+answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
+answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
 
 @ public
 fn run(string policy, string launch_route, string terminate_route) → void {
@@ -59,4 +61,14 @@ fn set_launch_at_login(bool enabled) → bool {
 @ public
 fn notify_ui(string topic) → void {
     call 'apple:app/notify_ui' (topic) ⊥ pass
+}
+
+@ public
+fn subscribe_lifecycle(string name, string callback_route) → bool {
+    return call 'apple:app/subscribe_lifecycle' ([name, callback_route]) ⊥ false
+}
+
+@ public
+fn unsubscribe_lifecycle(string name) → bool {
+    return call 'apple:app/unsubscribe_lifecycle' (name) ⊥ false
 }
