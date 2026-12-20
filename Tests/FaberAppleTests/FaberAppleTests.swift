@@ -2,6 +2,9 @@ import Foundation
 import XCTest
 @testable import FaberApple
 import FaberRuntime
+#if os(iOS)
+import LocalAuthentication
+#endif
 
 private final class StubHTTPURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
@@ -1451,6 +1454,366 @@ final class FaberAppleTests: XCTestCase {
             "lc:active",
             "terminate",
         ])
+    }
+    #endif
+
+    func testBiometricsAvailabilityMatrixNeverEvaluatesOrGrantsAccess() throws {
+        final class FakeBiometricsContext: FaberAppleBiometricsContext, @unchecked Sendable {
+            private let lock = NSLock()
+            private let configuredType: FaberAppleBiometryType
+            private let configuredCanEvaluate: Bool
+            private let configuredError: NSError?
+            private var _canEvaluateCalls = 0
+            private var _evaluateCalls = 0
+            private var _invalidateCalls = 0
+            private var _readBiometryBeforeCanEvaluate = false
+            private var _policies: [FaberAppleBiometricsPolicy] = []
+
+            var canEvaluateCalls: Int {
+                lock.lock(); defer { lock.unlock() }; return _canEvaluateCalls
+            }
+            var evaluateCalls: Int {
+                lock.lock(); defer { lock.unlock() }; return _evaluateCalls
+            }
+            var invalidateCalls: Int {
+                lock.lock(); defer { lock.unlock() }; return _invalidateCalls
+            }
+            var readBiometryBeforeCanEvaluate: Bool {
+                lock.lock(); defer { lock.unlock() }; return _readBiometryBeforeCanEvaluate
+            }
+            var policies: [FaberAppleBiometricsPolicy] {
+                lock.lock(); defer { lock.unlock() }; return _policies
+            }
+
+            init(biometryType: FaberAppleBiometryType, canEvaluate: Bool, error: NSError? = nil) {
+                self.configuredType = biometryType
+                self.configuredCanEvaluate = canEvaluate
+                self.configuredError = error
+            }
+
+            var biometryType: FaberAppleBiometryType {
+                lock.lock()
+                if _canEvaluateCalls == 0 {
+                    _readBiometryBeforeCanEvaluate = true
+                }
+                lock.unlock()
+                return configuredType
+            }
+
+            func canEvaluatePolicy(_ policy: FaberAppleBiometricsPolicy, error: inout NSError?) -> Bool {
+                lock.lock()
+                _canEvaluateCalls += 1
+                _policies.append(policy)
+                lock.unlock()
+                error = configuredError
+                return configuredCanEvaluate
+            }
+
+            func evaluatePolicy(
+                _ policy: FaberAppleBiometricsPolicy,
+                localizedReason: String,
+                reply: @escaping @Sendable (Bool, Error?) -> Void
+            ) {
+                lock.lock()
+                _evaluateCalls += 1
+                lock.unlock()
+                reply(true, nil)
+            }
+
+            func invalidate() {
+                lock.lock()
+                _invalidateCalls += 1
+                lock.unlock()
+            }
+        }
+
+        let cases: [(
+            label: String,
+            type: FaberAppleBiometryType,
+            canEval: Bool,
+            error: NSError?,
+            expectedAvailable: Bool,
+            expectedStatus: FaberAppleBiometricsStatus,
+            expectedCode: Int?
+        )] = [
+            ("available-face-id", .faceID, true, nil, true, .available, nil),
+            ("available-touch-id", .touchID, true, nil, true, .available, nil),
+            ("available-optic-id", .opticID, true, nil, true, .available, nil),
+            ("available-unknown-modality", .unknown, true, nil, true, .available, nil),
+            ("can-evaluate-but-none-modality", .none, true, nil, false, .notAvailable, nil),
+            (
+                "not-available-no-hardware",
+                .none,
+                false,
+                FaberAppleBiometricsContextError(status: .notAvailable, code: -6, message: "No biometric hardware") as NSError,
+                false,
+                .notAvailable,
+                -6
+            ),
+            (
+                "not-enrolled-face-id",
+                .faceID,
+                false,
+                FaberAppleBiometricsContextError(status: .notEnrolled, code: -7, message: "Face ID is not enrolled") as NSError,
+                false,
+                .notEnrolled,
+                -7
+            ),
+            (
+                "passcode-not-set-touch-id",
+                .touchID,
+                false,
+                FaberAppleBiometricsContextError(status: .passcodeNotSet, code: -5, message: "Passcode is not set") as NSError,
+                false,
+                .passcodeNotSet,
+                -5
+            ),
+            (
+                "lockout-face-id",
+                .faceID,
+                false,
+                FaberAppleBiometricsContextError(status: .lockout, code: -8, message: "Biometry is locked out") as NSError,
+                false,
+                .lockout,
+                -8
+            ),
+            (
+                "other-structured-unavailable",
+                .faceID,
+                false,
+                FaberAppleBiometricsContextError(status: .unavailable, code: -9, message: "Invalid context") as NSError,
+                false,
+                .unavailable,
+                -9
+            ),
+            (
+                "defensive-available-error-downgraded",
+                .touchID,
+                false,
+                FaberAppleBiometricsContextError(status: .available, code: -99, message: "  ") as NSError,
+                false,
+                .unavailable,
+                -99
+            ),
+            (
+                "generic-nserror",
+                .touchID,
+                false,
+                NSError(domain: "org.faberlang.test", code: 42, userInfo: [NSLocalizedDescriptionKey: "policy denied"]),
+                false,
+                .unavailable,
+                42
+            ),
+            ("nil-error-no-hardware", .none, false, nil, false, .notAvailable, nil),
+            ("nil-error-with-hardware", .faceID, false, nil, false, .unavailable, nil),
+        ]
+
+        for entry in cases {
+            let fake = FakeBiometricsContext(
+                biometryType: entry.type,
+                canEvaluate: entry.canEval,
+                error: entry.error
+            )
+            let result = FaberAppleBiometrics.availability(contextFactory: { fake })
+            XCTAssertEqual(result.available, entry.expectedAvailable, entry.label)
+            XCTAssertEqual(result.status, entry.expectedStatus, entry.label)
+            XCTAssertEqual(result.biometryType, entry.type, entry.label)
+            XCTAssertFalse(result.authenticated, "\(entry.label): capability check must never authenticate")
+            XCTAssertEqual(result.errorCode, entry.expectedCode, entry.label)
+            if entry.expectedAvailable {
+                XCTAssertEqual(result.reason, "", entry.label)
+            } else {
+                XCTAssertFalse(result.reason.isEmpty, "\(entry.label): unavailable reason should be non-empty")
+            }
+
+            let parsed = FaberAppleBiometricsAvailability.parse(result.json)
+            XCTAssertEqual(parsed, result, "\(entry.label): JSON round-trip mismatch")
+
+            XCTAssertEqual(fake.canEvaluateCalls, 1, entry.label)
+            XCTAssertEqual(fake.policies, [.deviceOwnerAuthenticationWithBiometrics], entry.label)
+            XCTAssertFalse(fake.readBiometryBeforeCanEvaluate, "\(entry.label): biometryType read before canEvaluatePolicy")
+            XCTAssertEqual(fake.evaluateCalls, 0, "\(entry.label): capability check must never call evaluatePolicy")
+            XCTAssertEqual(fake.invalidateCalls, 0, entry.label)
+        }
+
+        // Malformed or contradictory payloads are rejected by parse(_:).
+        let malformedPayloads = [
+            "",
+            "{bad",
+            #"{"authenticated":true,"available":true,"biometry_type":"face_id","reason":"","status":"available"}"#,
+            #"{"authenticated":false,"available":true,"biometry_type":"face_id","reason":"","status":"not_enrolled"}"#,
+            #"{"authenticated":false,"available":false,"biometry_type":"face_id","reason":"x","status":"available"}"#,
+            #"{"authenticated":false,"available":true,"biometry_type":"none","reason":"","status":"available"}"#,
+        ]
+        for payload in malformedPayloads {
+            XCTAssertNil(FaberAppleBiometricsAvailability.parse(payload), "expected nil for \(String(reflecting: payload))")
+        }
+
+        // Consecutive queries create a fresh context each time so enrollment changes
+        // take effect immediately without stale caching.
+        final class EnrollmentToggleBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var enrolled = false
+            var factoryCalls = 0
+            func next() -> FakeBiometricsContext {
+                lock.lock()
+                defer { lock.unlock() }
+                factoryCalls += 1
+                if enrolled {
+                    return FakeBiometricsContext(biometryType: .faceID, canEvaluate: true)
+                }
+                return FakeBiometricsContext(
+                    biometryType: .faceID,
+                    canEvaluate: false,
+                    error: FaberAppleBiometricsContextError(status: .notEnrolled, code: -7, message: "not enrolled") as NSError
+                )
+            }
+        }
+        let toggle = EnrollmentToggleBox()
+        let beforeEnroll = FaberAppleBiometrics.availability(contextFactory: { toggle.next() })
+        XCTAssertEqual(beforeEnroll.status, .notEnrolled)
+        XCTAssertFalse(beforeEnroll.available)
+        XCTAssertFalse(beforeEnroll.authenticated)
+
+        toggle.enrolled = true
+        let afterEnroll = FaberAppleBiometrics.availability(contextFactory: { toggle.next() })
+        XCTAssertEqual(afterEnroll.status, .available)
+        XCTAssertTrue(afterEnroll.available)
+        XCTAssertEqual(afterEnroll.biometryType, .faceID)
+        XCTAssertFalse(afterEnroll.authenticated)
+
+        toggle.enrolled = false
+        let afterUnenroll = FaberAppleBiometrics.availability(contextFactory: { toggle.next() })
+        XCTAssertEqual(afterUnenroll.status, .notEnrolled)
+        XCTAssertFalse(afterUnenroll.available)
+        XCTAssertFalse(afterUnenroll.authenticated)
+        XCTAssertEqual(toggle.factoryCalls, 3)
+    }
+
+    func testBiometricsDispatchAndPlatformDefaultBehavior() throws {
+        final class StubContext: FaberAppleBiometricsContext, @unchecked Sendable {
+            let biometryType: FaberAppleBiometryType = .faceID
+            var evaluateCalls = 0
+            func canEvaluatePolicy(_ policy: FaberAppleBiometricsPolicy, error: inout NSError?) -> Bool {
+                true
+            }
+            func evaluatePolicy(
+                _ policy: FaberAppleBiometricsPolicy,
+                localizedReason: String,
+                reply: @escaping @Sendable (Bool, Error?) -> Void
+            ) {
+                evaluateCalls += 1
+                reply(true, nil)
+            }
+            func invalidate() {}
+        }
+
+        // 1. Default host behavior is platform-specific.
+        let defaultHost = FaberAppleHost(defaultsSuiteName: suiteName)
+        defaultHost.install()
+        for route in ["apple:ios/biometrics/availability", "@faberlang/apple:ios/biometrics/availability"] {
+            let raw = try FaberSermo.open(route).readText()
+            guard let parsed = FaberAppleBiometricsAvailability.parse(raw) else {
+                XCTFail("failed to parse default payload from \(route): \(String(reflecting: raw))")
+                continue
+            }
+            XCTAssertFalse(parsed.authenticated)
+            #if !os(iOS)
+            XCTAssertFalse(parsed.available)
+            XCTAssertEqual(parsed.status, .unsupported)
+            XCTAssertEqual(parsed.biometryType, .none)
+            #else
+            // Live LAContext on iOS / iOS Simulator: hardware may be enrolled or not enrolled.
+            if parsed.available {
+                XCTAssertEqual(parsed.status, .available)
+                XCTAssertNotEqual(parsed.biometryType, .none)
+            } else {
+                XCTAssertNotEqual(parsed.status, .available)
+                XCTAssertNotEqual(parsed.status, .unsupported)
+            }
+            #endif
+
+            // Malformed non-nil openers fail closed with wrong_type.
+            for badOpener in [42 as Any, "extra" as Any, ["unexpected"] as Any] {
+                XCTAssertThrowsError(try FaberSermo.open(route, opener: badOpener).readText()) { error in
+                    XCTAssertEqual((error as? FaberSermoFault)?.kind, "wrong_type")
+                }
+            }
+            // Boxed nil opener is accepted as no argument.
+            let nilString: String? = nil
+            XCTAssertNotNil(FaberAppleBiometricsAvailability.parse(try FaberSermo.open(route, opener: nilString as Any).readText()))
+        }
+
+        // 2. Injected host factory flows through both short and canonical dispatch without prompting.
+        FaberSermo.reset()
+        let stub = StubContext()
+        let injectedHost = FaberAppleHost(defaultsSuiteName: suiteName, biometricsContextFactory: { stub })
+        injectedHost.install()
+        for route in ["apple:ios/biometrics/availability", "@faberlang/apple:ios/biometrics/availability"] {
+            let raw = try FaberSermo.open(route).readText()
+            let parsed = FaberAppleBiometricsAvailability.parse(raw)
+            XCTAssertEqual(parsed?.available, true)
+            XCTAssertEqual(parsed?.status, .available)
+            XCTAssertEqual(parsed?.biometryType, .faceID)
+            XCTAssertEqual(parsed?.authenticated, false)
+        }
+        XCTAssertEqual(stub.evaluateCalls, 0)
+    }
+
+    #if os(iOS)
+    func testBiometricsLocalAuthenticationErrorAndModalityMapping() {
+        XCTAssertEqual(FaberAppleBiometrics.mapBiometryType(.none), .none)
+        XCTAssertEqual(FaberAppleBiometrics.mapBiometryType(.touchID), .touchID)
+        XCTAssertEqual(FaberAppleBiometrics.mapBiometryType(.faceID), .faceID)
+        XCTAssertEqual(FaberAppleBiometrics.mapBiometryType(.opticID), .opticID)
+
+        let expectedStatuses: [(LAError.Code, FaberAppleBiometricsStatus)] = [
+            (.biometryNotAvailable, .notAvailable),
+            (.biometryNotEnrolled, .notEnrolled),
+            (.passcodeNotSet, .passcodeNotSet),
+            (.biometryLockout, .lockout),
+            (.authenticationFailed, .unavailable),
+            (.userCancel, .unavailable),
+            (.systemCancel, .unavailable),
+            (.appCancel, .unavailable),
+            (.invalidContext, .unavailable),
+        ]
+
+        final class LAErrorContext: FaberAppleBiometricsContext, @unchecked Sendable {
+            let biometryType: FaberAppleBiometryType
+            let error: NSError
+            var evaluateCalls = 0
+            init(biometryType: FaberAppleBiometryType, error: NSError) {
+                self.biometryType = biometryType
+                self.error = error
+            }
+            func canEvaluatePolicy(_ policy: FaberAppleBiometricsPolicy, error: inout NSError?) -> Bool {
+                error = self.error
+                return false
+            }
+            func evaluatePolicy(
+                _ policy: FaberAppleBiometricsPolicy,
+                localizedReason: String,
+                reply: @escaping @Sendable (Bool, Error?) -> Void
+            ) {
+                evaluateCalls += 1
+                reply(false, error)
+            }
+            func invalidate() {}
+        }
+
+        for (code, expectedStatus) in expectedStatuses {
+            let err = NSError(domain: LAErrorDomain, code: code.rawValue)
+            let fake = LAErrorContext(biometryType: .faceID, error: err)
+            let result = FaberAppleBiometrics.availability(contextFactory: { fake })
+            XCTAssertFalse(result.available)
+            XCTAssertFalse(result.authenticated)
+            XCTAssertEqual(result.status, expectedStatus)
+            XCTAssertEqual(result.errorCode, code.rawValue)
+            XCTAssertEqual(result.biometryType, .faceID)
+            XCTAssertFalse(result.reason.isEmpty)
+            XCTAssertEqual(fake.evaluateCalls, 0)
+        }
     }
     #endif
 }

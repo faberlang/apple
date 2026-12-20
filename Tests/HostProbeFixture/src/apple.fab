@@ -21,6 +21,7 @@ answer 'apple:url/unsubscribe_inbound' (string name) external → bool
 answer 'apple:net/subscribe' (list<string> args) external → bool
 answer 'apple:net/unsubscribe' (string name) external → bool
 answer 'apple:net/current' () external → string
+answer 'apple:ios/biometrics/availability' () external → string
 
 @ public
 fn read_text(string path) → string {
@@ -111,4 +112,9 @@ fn net_unsubscribe(string name) → bool {
 @ public
 fn net_current() → string {
     return call 'apple:net/current' ⊥ «{"interfaces":[],"is_constrained":false,"is_expensive":false,"observed":false,"sequence":0,"status":"unavailable"}»
+}
+
+@ public
+fn ios_biometrics_availability() → string {
+    return call 'apple:ios/biometrics/availability' ⊥ «{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}»
 }

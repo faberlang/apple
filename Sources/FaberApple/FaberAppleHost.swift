@@ -16,19 +16,24 @@ import FaberRuntime
 ///
 /// Alternatively, call `FaberAppleHost().install()` to register `apple:*` routes
 /// directly on `FaberSermo` without a generated protocol.
+private enum _FaberNoOpener {}
+
 open class FaberAppleHost: @unchecked Sendable {
     public let defaults: FaberAppleDefaults
     public let logSubsystem: String
     public let logCategory: String
+    public let biometricsContextFactory: FaberAppleBiometricsContextFactory
 
     public init(
         defaultsSuiteName: String? = nil,
         logSubsystem: String = "org.faberlang.apple",
-        logCategory: String = "faber"
+        logCategory: String = "faber",
+        biometricsContextFactory: FaberAppleBiometricsContextFactory? = nil
     ) {
         self.defaults = FaberAppleDefaults(suiteName: defaultsSuiteName)
         self.logSubsystem = logSubsystem
         self.logCategory = logCategory
+        self.biometricsContextFactory = biometricsContextFactory ?? FaberAppleBiometrics.defaultContextFactory
     }
 
     // MARK: - apple:os/*
@@ -824,6 +829,12 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleHaptics.notification(kind)
     }
 
+    // MARK: - apple:ios/biometrics/*
+
+    open func apple_ios_biometrics_availability() throws -> String {
+        FaberAppleBiometrics.availabilityJSON(contextFactory: biometricsContextFactory)
+    }
+
     // MARK: - Dynamic FaberSermo Dispatch
 
     /// Install this host directly onto `FaberSermo` for dynamic route dispatch.
@@ -1140,6 +1151,13 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:ios/haptics/notification":
             let kind: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_ios_haptics_notification(kind)
+        case "apple:ios/biometrics/availability":
+            let _: _FaberNoOpener? = try FaberSermo.decodeOptionalOpener(
+                opener,
+                as: _FaberNoOpener.self,
+                route: route
+            )
+            return try apple_ios_biometrics_availability()
         default:
             throw FaberSermoFault(kind: "unavailable", message: "unsupported ad route: \(route)")
         }

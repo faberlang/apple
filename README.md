@@ -25,7 +25,8 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
   - `apple:ios/share`: iOS-only `UIActivityViewController` share sheet for text and `http`/`https` URLs, anchored strictly to the originating scene (with valid iPad popover anchor) and returning correlated completion events via `FaberAppleEvents`
   - `apple:ios/haptics/*`: iOS-only UIKit feedback generators (`selection`, `impact`, `notification`) invoked on `@MainActor`, returning explicit acceptance vs invalid/unsupported results without implying perceptible hardware vibration
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `net.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`) under route namespace `@faberlang/apple`.
+  - `apple:ios/biometrics/*`: iOS-only biometric capability query backed by `LocalAuthentication` (`availability`), without prompting or granting access
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `net.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`, `ios_biometrics.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 - **`Tests/HostProbeFixture/`**: Reusable Swift 6 CLI probe exercising freshly emitted `FaberHost` bindings and dynamic `FaberAppleHost.dispatch` routing against the real `FaberRuntime` and `FaberApple` products.
 
@@ -394,6 +395,34 @@ Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 
   3. Trigger `impact("light")`, `impact("medium")`, `impact("heavy")`, `impact("soft")`, and `impact("rigid")` in sequence — confirm distinct intensity and sharpness differences (especially `soft` vs `rigid` and `light` vs `heavy`).
   4. Trigger `notification("success")`, `notification("warning")`, and `notification("error")` — confirm the three distinct multi-pulse UIKit patterns.
   5. Repeat with **System Haptics** disabled (or on an iPad without a Taptic Engine) — confirm requests still return `"accepted"` without crashing and document that callers must not treat `"accepted"` as proof of physical vibration.
+
+## iOS Biometric Availability (`apple:ios/biometrics/availability`)
+
+`apple:ios/biometrics/availability` (iOS 18+ only; returns `"unsupported"` on macOS, tvOS, watchOS, and visionOS) checks whether biometric authentication hardware is present, enrolled, and ready to evaluate using `LocalAuthentication` (`LAContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error:)`).
+
+- **Capability, never authentication:** Capability queries never call `evaluatePolicy`, never show a prompt, and never grant access. The payload always sets `"authenticated": false`. Biometric prompting and cancellation are separate work.
+- **Consuming app requirement (`NSFaceIDUsageDescription`):** Any iOS app that subsequently prompts for Face ID must include `NSFaceIDUsageDescription` in its `Info.plist` explaining why biometric authentication is requested. Without it, Face ID evaluation fails at runtime on iOS.
+- **Canonical JSON payload** (sorted keys, optional `error_code` omitted when `nil`):
+
+```json
+{"authenticated":false,"available":true,"biometry_type":"face_id","reason":"","status":"available"}
+```
+
+| Field | Type | Values / Meaning |
+| --- | --- | --- |
+| `available` | `bool` | `true` only when `status == "available"` and `biometry_type != "none"`. Never indicates the user has authenticated. |
+| `status` | `string` | `"available"`, `"not_available"` (no hardware), `"not_enrolled"`, `"passcode_not_set"`, `"lockout"`, `"unavailable"` (other `LAError` or evaluation failure), or `"unsupported"` (non-iOS platforms). |
+| `biometry_type` | `string` | `"none"`, `"touch_id"`, `"face_id"`, `"optic_id"`, or `"unknown"`. Read only after `canEvaluatePolicy(_:error:)`. |
+| `authenticated` | `bool` | Always `false` for capability queries. |
+| `error_code` | `int` (optional) | Platform error code (for example `LAError.Code.rawValue`) when unavailable. |
+| `reason` | `string` | Human-readable detail when unavailable or unsupported; `""` when available. |
+
+- **Failure behavior & validation:**
+  - **No-host fallback:** `availability()` in `src/ios_biometrics.fab` falls back to `{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}` when no host is installed or the route faults.
+  - **Malformed openers:** `FaberAppleHost.dispatch` rejects any non-nil opener on `apple:ios/biometrics/availability` (and `@faberlang/apple:ios/biometrics/availability`) with `FaberSermoFault(kind: "wrong_type")`.
+  - **Swift helpers:** `FaberAppleBiometricsAvailability.parse(_:)` rejects malformed JSON, contradictory `available`/`status` combinations, `available == true` with `biometry_type == "none"`, and any payload with `authenticated == true`. `FaberAppleHost(biometricsContextFactory:)` accepts an injectable `FaberAppleBiometricsContext` factory (reusable for prompt evaluation and deterministic unit tests).
+- **Fresh-context evaluation (enrollment changes):** Every query allocates a fresh `LAContext` from `contextFactory` with no capability caching, so device or Simulator enrollment changes (for example Simulator **Features → Face ID → Enrolled**, since `xcrun simctl` has no enrollment toggle command) are reflected on the next call.
+- **Platform guards:** `LocalAuthentication` is imported only inside `#if os(iOS)`, and `UIKit` is not imported. Non-iOS platforms return status `"unsupported"` cleanly without touching iOS frameworks.
 
 ## Adding to Xcode or SwiftPM
 
