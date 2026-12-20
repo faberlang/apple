@@ -1,0 +1,14 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./apple"
+
+@ public
+fn probe_read_text(string path) → string {
+    return apple.read_text(path)
+}
+
+answer 'probe:read_text' (string path) → string {
+    return probe_read_text(path)
+}

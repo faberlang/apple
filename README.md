@@ -24,6 +24,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
 - **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
+- **`Tests/HostProbeFixture/`**: Reusable Swift 6 CLI probe exercising freshly emitted `FaberHost` bindings and dynamic `FaberAppleHost.dispatch` routing against the real `FaberRuntime` and `FaberApple` products.
 
 ## Bidirectional Events (Host → Faber Callbacks)
 
@@ -140,7 +141,17 @@ In Xcode, add `https://github.com/faberlang/apple.git` via **File → Add Packag
 ./scripta/check
 ```
 
-Runs `swift test` on macOS, Swift 6 strict-concurrency SDK checks for macOS, iOS (`iphoneos`), and iOS Simulator (`iphonesimulator`), and (when `faber` is installed) `faber check` on `src/*.fab` and `examples/hello-apple`.
+Runs `swift test` on macOS, Swift 6 strict-concurrency SDK checks for macOS, iOS (`iphoneos`), and iOS Simulator (`iphonesimulator`), and (when `faber` is installed) `faber check` on `src/*.fab` and `examples/hello-apple` plus `./scripta/host-probe`.
+
+To run the generated host probe directly (or verify negative controls for absent/misrouted bindings):
+
+```bash
+./scripta/host-probe
+./scripta/host-probe --fault absent --case apple:fs/read_text
+./scripta/host-probe --fault misrouted --case apple:fs/read_text
+```
+
+See [Tests/HostProbeFixture/README.md](Tests/HostProbeFixture/README.md) for how to add a route case.
 
 ### Pinned Toolchain Bootstrap
 

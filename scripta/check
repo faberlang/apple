@@ -45,8 +45,10 @@ if [[ -n "$FABER_BIN" ]]; then
         "$FABER_BIN" check "$f"
     done
     "$FABER_BIN" check "$ROOT/examples/hello-apple/src/main.fab"
+    echo "==> Running generated host probe"
+    FABER="$FABER_BIN" "$ROOT/scripta/host-probe"
 else
-    echo "==> Skipping faber check (faber CLI not found in PATH)"
+    echo "==> Skipping faber check and host probe (faber CLI not found in PATH)"
 fi
 
 echo "==> All checks passed"
