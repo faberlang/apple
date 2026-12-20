@@ -1,6 +1,7 @@
 import Foundation
 import XCTest
-import FaberApple
+@testable import FaberApple
+import FaberRuntime
 #if canImport(Security)
 import Security
 #endif
@@ -571,5 +572,481 @@ final class FaberAppleKeychainTests: XCTestCase {
         let deletedRead = await FaberAppleKeychain.getChecked(service: service, account: account)
         XCTAssertEqual(deletedExists, .missing)
         XCTAssertEqual(deletedRead, .missing)
+    }
+
+    func testLookupResponseEncodingIsLosslessAndNeverLeaksSecrets() {
+        let sentinel = "synthetic-secret-\(UUID().uuidString)"
+        let samples: [String] = [
+            "",
+            "missing",
+            "error",
+            "error\nreason",
+            "line1\nline2\r\n\ttab",
+            "\"quoted\" \\ backslash \0 nul",
+            "«§» Café 日本語 🚀 \(sentinel)",
+        ]
+
+        for (index, secret) in samples.enumerated() {
+            let id = "req-\(index)"
+            let response = FaberAppleKeychainLookupResponse.read(id: id, result: .ok(secret))
+            let json = FaberAppleKeychain.encodeLookupResponse(response)
+            XCTAssertTrue(FaberAppleJSON.has(json: json, path: "value"), "value key must exist for sample \(index)")
+            XCTAssertEqual(FaberAppleJSON.get(json: json, path: "id"), id)
+            XCTAssertEqual(FaberAppleJSON.get(json: json, path: "operation"), "get")
+            XCTAssertEqual(FaberAppleJSON.get(json: json, path: "status"), "ok")
+            XCTAssertEqual(FaberAppleJSON.get(json: json, path: "value"), secret)
+            XCTAssertEqual(FaberAppleKeychain.decodeLookupResponse(json), response)
+        }
+
+        // Missing value omits `value` completely (distinct from empty `""`).
+        let missingRead = FaberAppleKeychainLookupResponse.read(id: "req-missing", result: .missing)
+        let missingReadJSON = FaberAppleKeychain.encodeLookupResponse(missingRead)
+        XCTAssertEqual(missingReadJSON, "{\"id\":\"req-missing\",\"operation\":\"get\",\"status\":\"missing\"}")
+        XCTAssertFalse(FaberAppleJSON.has(json: missingReadJSON, path: "value"))
+        XCTAssertEqual(FaberAppleKeychain.decodeLookupResponse(missingReadJSON), missingRead)
+
+        // Existence envelopes keep ok/missing/error distinct and never carry `value`.
+        let existsTrue = FaberAppleKeychainLookupResponse.exists(id: "ex-1", result: .exists)
+        let existsTrueJSON = FaberAppleKeychain.encodeLookupResponse(existsTrue)
+        XCTAssertEqual(existsTrueJSON, "{\"exists\":true,\"id\":\"ex-1\",\"operation\":\"exists\",\"status\":\"ok\"}")
+        XCTAssertFalse(FaberAppleJSON.has(json: existsTrueJSON, path: "value"))
+        XCTAssertEqual(FaberAppleKeychain.decodeLookupResponse(existsTrueJSON), existsTrue)
+
+        let existsMissing = FaberAppleKeychainLookupResponse.exists(id: "ex-2", result: .missing)
+        let existsMissingJSON = FaberAppleKeychain.encodeLookupResponse(existsMissing)
+        XCTAssertEqual(existsMissingJSON, "{\"exists\":false,\"id\":\"ex-2\",\"operation\":\"exists\",\"status\":\"missing\"}")
+        XCTAssertFalse(FaberAppleJSON.has(json: existsMissingJSON, path: "value"))
+        XCTAssertEqual(FaberAppleKeychain.decodeLookupResponse(existsMissingJSON), existsMissing)
+
+        // Error envelopes carry classification/status without secret, value, or exists.
+        let lockedErr = FaberAppleKeychainLookupResponse.read(
+            id: "err-1",
+            result: .error(FaberAppleKeychainError(kind: .locked, status: Self.statusInteractionNotAllowed, message: "interaction not allowed"))
+        )
+        let lockedErrJSON = FaberAppleKeychain.encodeLookupResponse(lockedErr)
+        XCTAssertEqual(FaberAppleJSON.get(json: lockedErrJSON, path: "status"), "error")
+        XCTAssertEqual(FaberAppleJSON.get(json: lockedErrJSON, path: "error_kind"), "locked")
+        XCTAssertEqual(FaberAppleJSON.get(json: lockedErrJSON, path: "os_status"), "\(Self.statusInteractionNotAllowed)")
+        XCTAssertFalse(FaberAppleJSON.has(json: lockedErrJSON, path: "value"))
+        XCTAssertFalse(FaberAppleJSON.has(json: lockedErrJSON, path: "exists"))
+        XCTAssertFalse(lockedErrJSON.contains(sentinel))
+        XCTAssertEqual(FaberAppleKeychain.decodeLookupResponse(lockedErrJSON), lockedErr)
+
+        let noStatusErr = FaberAppleKeychainLookupResponse.exists(
+            id: "err-2",
+            result: .error(FaberAppleKeychainError(kind: .invalidQuery, status: nil, message: "service and account must be non-empty"))
+        )
+        let noStatusErrJSON = FaberAppleKeychain.encodeLookupResponse(noStatusErr)
+        XCTAssertFalse(FaberAppleJSON.has(json: noStatusErrJSON, path: "os_status"))
+        XCTAssertFalse(FaberAppleJSON.has(json: noStatusErrJSON, path: "value"))
+        XCTAssertFalse(FaberAppleJSON.has(json: noStatusErrJSON, path: "exists"))
+        XCTAssertEqual(FaberAppleKeychain.decodeLookupResponse(noStatusErrJSON), noStatusErr)
+    }
+
+    func testDispatcherDeterministicFakeDeliveryOverlapTeardownAndLateEvents() {
+        final class FakeDeliveryQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var queued: [(route: String, payload: String, shouldDeliver: @Sendable () -> Bool)] = []
+            private var deliveredItems: [(route: String, payload: String)] = []
+            private var enqueueEvents: [DispatchSemaphore] = []
+
+            func expectEnqueue() -> DispatchSemaphore {
+                let sem = DispatchSemaphore(value: 0)
+                lock.lock()
+                enqueueEvents.append(sem)
+                lock.unlock()
+                return sem
+            }
+
+            func enqueue(route: String, payload: String, shouldDeliver: @escaping @Sendable () -> Bool) {
+                lock.lock()
+                queued.append((route: route, payload: payload, shouldDeliver: shouldDeliver))
+                let waiters = enqueueEvents
+                enqueueEvents.removeAll()
+                lock.unlock()
+                for waiter in waiters {
+                    waiter.signal()
+                }
+            }
+
+            var pendingCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return queued.count
+            }
+
+            var delivered: [(route: String, payload: String)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return deliveredItems
+            }
+
+            func drainAll(duplicateCheck: Bool = false) {
+                while true {
+                    lock.lock()
+                    guard !queued.isEmpty else {
+                        lock.unlock()
+                        return
+                    }
+                    let item = queued.removeFirst()
+                    lock.unlock()
+                    if item.shouldDeliver() {
+                        lock.lock()
+                        deliveredItems.append((route: item.route, payload: item.payload))
+                        lock.unlock()
+                        if duplicateCheck {
+                            // A second delivery attempt for the same request token must be denied.
+                            XCTAssertFalse(item.shouldDeliver())
+                        }
+                    }
+                }
+            }
+        }
+
+        let queue = FakeDeliveryQueue()
+        let dispatcher = FaberAppleKeychainDispatcher { route, payload, shouldDeliver in
+            queue.enqueue(route: route, payload: payload, shouldDeliver: shouldDeliver)
+        }
+
+        // Blank id or callbackRoute fails synchronously without touching executor or queue.
+        let skippedExecs = AtomicCounter()
+        XCTAssertFalse(dispatcher.enqueueRead(id: "", service: "svc", account: "a", callbackRoute: "@test/cb") { _, _ in
+            _ = skippedExecs.increment()
+            return FaberAppleKeychainQueryResponse(status: Self.statusNotFound, payload: .none)
+        })
+        XCTAssertFalse(dispatcher.enqueueRead(id: "  \n", service: "svc", account: "a", callbackRoute: "@test/cb") { _, _ in
+            _ = skippedExecs.increment()
+            return FaberAppleKeychainQueryResponse(status: Self.statusNotFound, payload: .none)
+        })
+        XCTAssertFalse(dispatcher.enqueueExists(id: "r1", service: "svc", account: "a", callbackRoute: "   ") { _, _ in
+            _ = skippedExecs.increment()
+            return FaberAppleKeychainQueryResponse(status: Self.statusNotFound, payload: .none)
+        })
+        XCTAssertEqual(skippedExecs.value, 0)
+        XCTAssertEqual(dispatcher.pendingCount, 0)
+        XCTAssertEqual(queue.pendingCount, 0)
+
+        // Overlapping requests (including duplicate correlation IDs) complete out-of-order and deliver strictly once each.
+        let slowGate = DispatchSemaphore(value: 0)
+        let fastDone = queue.expectEnqueue()
+        XCTAssertTrue(dispatcher.enqueueRead(id: "same-id", service: "svc", account: "slow", callbackRoute: "@test/slow") { _, _ in
+            slowGate.wait()
+            return FaberAppleKeychainQueryResponse(status: Self.statusSuccess, payload: .data(Data("slow-val".utf8)))
+        })
+        XCTAssertTrue(dispatcher.enqueueRead(id: "same-id", service: "svc", account: "fast", callbackRoute: "@test/fast") { _, _ in
+            FaberAppleKeychainQueryResponse(status: Self.statusSuccess, payload: .data(Data("".utf8)))
+        })
+        XCTAssertEqual(fastDone.wait(timeout: .now() + .seconds(2)), .success)
+        let slowDone = queue.expectEnqueue()
+        slowGate.signal()
+        XCTAssertEqual(slowDone.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Drain with duplicate shouldDeliver verification.
+        XCTAssertEqual(queue.pendingCount, 2)
+        queue.drainAll(duplicateCheck: true)
+        XCTAssertEqual(dispatcher.pendingCount, 0)
+        XCTAssertEqual(queue.delivered.count, 2)
+        let first = FaberAppleKeychain.decodeLookupResponse(queue.delivered[0].payload)
+        let second = FaberAppleKeychain.decodeLookupResponse(queue.delivered[1].payload)
+        XCTAssertEqual(queue.delivered[0].route, "@test/fast")
+        XCTAssertEqual(first, .read(id: "same-id", result: .ok("")))
+        XCTAssertEqual(queue.delivered[1].route, "@test/slow")
+        XCTAssertEqual(second, .read(id: "same-id", result: .ok("slow-val")))
+
+        // Race B: teardown after enqueue, before delivery drain, drops the late event.
+        let enqueuedBeforeReset = queue.expectEnqueue()
+        XCTAssertTrue(dispatcher.enqueueExists(id: "queued-late", service: "svc", account: "a", callbackRoute: "@test/late") { _, _ in
+            FaberAppleKeychainQueryResponse(status: Self.statusSuccess, payload: .none)
+        })
+        XCTAssertEqual(enqueuedBeforeReset.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(queue.pendingCount, 1)
+        dispatcher.reset()
+        XCTAssertEqual(dispatcher.pendingCount, 0)
+        queue.drainAll()
+        XCTAssertEqual(queue.delivered.count, 2, "queued late event must be dropped after reset")
+
+        // Race A: teardown while worker is still in flight prevents even enqueueing.
+        let inFlightEntered = DispatchSemaphore(value: 0)
+        let inFlightGate = DispatchSemaphore(value: 0)
+        let inFlightFinished = DispatchSemaphore(value: 0)
+        XCTAssertTrue(dispatcher.enqueueRead(id: "inflight-late", service: "svc", account: "a", callbackRoute: "@test/late2") { _, _ in
+            inFlightEntered.signal()
+            inFlightGate.wait()
+            defer { inFlightFinished.signal() }
+            return FaberAppleKeychainQueryResponse(status: Self.statusSuccess, payload: .data(Data("never-deliver".utf8)))
+        })
+        XCTAssertEqual(inFlightEntered.wait(timeout: .now() + .seconds(2)), .success)
+        dispatcher.reset()
+        inFlightGate.signal()
+        XCTAssertEqual(inFlightFinished.wait(timeout: .now() + .seconds(2)), .success)
+        // Give worker closure a brief moment to return past isActive check.
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(queue.pendingCount, 0, "in-flight lookup must not enqueue after reset")
+        XCTAssertEqual(dispatcher.pendingCount, 0)
+        XCTAssertEqual(queue.delivered.count, 2)
+    }
+
+    @MainActor
+    func testCheckedRoutesViaHostDispatchMainActorOverlapDelayedAndUnavailable() throws {
+        final class FakeHost: FaberAppleHost, @unchecked Sendable {
+            let executor: FaberAppleKeychain.QueryExecutor
+
+            init(executor: @escaping FaberAppleKeychain.QueryExecutor) {
+                self.executor = executor
+                super.init()
+            }
+
+            override func apple_keychain_get_checked(_ args: [String]) throws -> Bool {
+                guard args.count >= 4 else {
+                    throw FaberSermoFault(
+                        kind: "invalid_argument",
+                        message: "apple:keychain/get_checked expects [id, service, account, callbackRoute]"
+                    )
+                }
+                return FaberAppleKeychain.getChecked(
+                    id: args[0],
+                    service: args[1],
+                    account: args[2],
+                    callbackRoute: args[3],
+                    executor: executor
+                )
+            }
+
+            override func apple_keychain_exists_checked(_ args: [String]) throws -> Bool {
+                guard args.count >= 4 else {
+                    throw FaberSermoFault(
+                        kind: "invalid_argument",
+                        message: "apple:keychain/exists_checked expects [id, service, account, callbackRoute]"
+                    )
+                }
+                return FaberAppleKeychain.existsChecked(
+                    id: args[0],
+                    service: args[1],
+                    account: args[2],
+                    callbackRoute: args[3],
+                    executor: executor
+                )
+            }
+        }
+
+        FaberSermo.reset()
+        FaberAppleKeychain.resetPendingLookups()
+        defer {
+            FaberAppleKeychain.resetPendingLookups()
+            FaberSermo.reset()
+        }
+
+        // Unavailable host fails closed.
+        for route in [
+            "apple:keychain/get_checked",
+            "@faberlang/apple:keychain/get_checked",
+            "apple:keychain/exists_checked",
+            "@faberlang/apple:keychain/exists_checked",
+        ] {
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: ["id", "svc", "acct", "@test/cb"]).readBool()) { error in
+                let fault = error as? FaberSermoFault
+                XCTAssertEqual(fault?.kind, "unavailable")
+            }
+        }
+
+        let delayedEntered = expectation(description: "delayed worker started")
+        let delayedGate = DispatchSemaphore(value: 0)
+        let received = ResultRecorder<(payload: String, onMain: Bool)>()
+        let delayedDone = expectation(description: "delayed callback delivered on main actor")
+        let sentinel = "synthetic-host-secret-\(UUID().uuidString)"
+
+        let fakeHost = FakeHost { query, expectsData in
+            #if canImport(Security)
+            let acct = (query[kSecAttrAccount as String] as? String) ?? ""
+            #else
+            let acct = (query["acct"] as? String) ?? ""
+            #endif
+            if acct == "delayed" {
+                delayedEntered.fulfill()
+                delayedGate.wait()
+                return FaberAppleKeychainQueryResponse(
+                    status: Self.statusSuccess,
+                    payload: expectsData ? .data(Data("delayed-ok".utf8)) : .none
+                )
+            }
+            if acct == "missing" {
+                return FaberAppleKeychainQueryResponse(status: Self.statusNotFound, payload: .none)
+            }
+            if acct == "locked" {
+                return FaberAppleKeychainQueryResponse(status: Self.statusInteractionNotAllowed, payload: .none)
+            }
+            if acct == "bad-utf8" {
+                return FaberAppleKeychainQueryResponse(
+                    status: Self.statusSuccess,
+                    payload: expectsData ? .data(Data(sentinel.utf8) + Data([0xff])) : .none
+                )
+            }
+            return FaberAppleKeychainQueryResponse(
+                status: Self.statusSuccess,
+                payload: expectsData ? .data(Data("".utf8)) : .none
+            )
+        }
+        fakeHost.install()
+        FaberSermo.registerRoute("@test/kc:cb") { opener in
+            let payload = (opener as? String) ?? ""
+            received.append((payload: payload, onMain: Thread.isMainThread))
+            if payload.contains("\"id\":\"delayed-1\"") {
+                delayedDone.fulfill()
+            }
+            return nil
+        }
+
+        // Delayed request must not block the main actor.
+        XCTAssertTrue(try FaberSermo.open(
+            "apple:keychain/get_checked",
+            opener: ["delayed-1", "org.faberlang.test", "delayed", "@test/kc:cb"]
+        ).readBool())
+        let mainProgressed = expectation(description: "main actor ran while keychain worker blocked")
+        DispatchQueue.main.async {
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(received.values.count, 0)
+            mainProgressed.fulfill()
+        }
+        wait(for: [delayedEntered, mainProgressed], timeout: 2.0)
+        delayedGate.signal()
+        wait(for: [delayedDone], timeout: 2.0)
+
+        // Dispatch short & canonical overlapping requests covering empty, missing, locked, invalid utf-8, and invalid query.
+        let batchDone = expectation(description: "all batch callbacks received")
+        let batchTarget = 1 + 6 // delayed-1 + 6 below
+        FaberSermo.registerRoute("@test/kc:batch") { opener in
+            let payload = (opener as? String) ?? ""
+            received.append((payload: payload, onMain: Thread.isMainThread))
+            if received.values.count == batchTarget {
+                batchDone.fulfill()
+            }
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:keychain/get_checked", opener: ["empty-1", "svc", "empty", "@test/kc:batch"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("apple:keychain/get_checked", opener: ["missing-1", "svc", "missing", "@test/kc:batch"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:keychain/get_checked", opener: ["locked-1", "svc", "locked", "@test/kc:batch"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("apple:keychain/get_checked", opener: ["badutf8-1", "svc", "bad-utf8", "@test/kc:batch"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("@faberlang/apple:keychain/exists_checked", opener: ["exists-locked-1", "svc", "locked", "@test/kc:batch"]).readBool())
+        XCTAssertTrue(try FaberSermo.open("apple:keychain/exists_checked", opener: ["exists-badq-1", " ", "acct", "@test/kc:batch"]).readBool())
+
+        wait(for: [batchDone], timeout: 2.0)
+        XCTAssertTrue(received.values.allSatisfy(\.onMain))
+        var byID: [String: FaberAppleKeychainLookupResponse] = [:]
+        for item in received.values {
+            XCTAssertFalse(item.payload.contains(sentinel))
+            let decoded = try XCTUnwrap(FaberAppleKeychain.decodeLookupResponse(item.payload))
+            XCTAssertNil(byID[decoded.id], "duplicate delivery for \(decoded.id)")
+            byID[decoded.id] = decoded
+        }
+        XCTAssertEqual(byID["delayed-1"], .read(id: "delayed-1", result: .ok("delayed-ok")))
+        XCTAssertEqual(byID["empty-1"], .read(id: "empty-1", result: .ok("")))
+        XCTAssertEqual(byID["missing-1"], .read(id: "missing-1", result: .missing))
+        XCTAssertEqual(byID["locked-1"]?.status, "error")
+        #if canImport(Security)
+        XCTAssertEqual(byID["locked-1"]?.errorKind, "locked")
+        XCTAssertEqual(byID["exists-locked-1"]?.errorKind, "locked")
+        #endif
+        XCTAssertEqual(byID["badutf8-1"]?.status, "error")
+        XCTAssertEqual(byID["badutf8-1"]?.errorKind, "invalid_data")
+        XCTAssertEqual(byID["exists-badq-1"]?.status, "error")
+        XCTAssertEqual(byID["exists-badq-1"]?.errorKind, "invalid_query")
+
+        // Throwing callback route does not crash the host.
+        let throwingDone = expectation(description: "throwing callback invoked")
+        FaberSermo.registerRoute("@test/kc:throw") { _ in
+            throwingDone.fulfill()
+            throw FaberSermoFault(kind: "app_error", message: "synthetic handler failure")
+        }
+        XCTAssertTrue(try FaberSermo.open("apple:keychain/get_checked", opener: ["throw-1", "svc", "empty", "@test/kc:throw"]).readBool())
+        wait(for: [throwingDone], timeout: 2.0)
+
+        // Malformed inputs on short and canonical dispatch names.
+        for route in [
+            "apple:keychain/get_checked",
+            "@faberlang/apple:keychain/get_checked",
+            "apple:keychain/exists_checked",
+            "@faberlang/apple:keychain/exists_checked",
+        ] {
+            for badArgs in [[], ["a"], ["a", "b"], ["a", "b", "c"]] {
+                XCTAssertThrowsError(try FaberSermo.open(route, opener: badArgs).readBool()) { error in
+                    XCTAssertEqual((error as? FaberSermoFault)?.kind, "invalid_argument")
+                }
+            }
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: "not-a-list").readBool()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "wrong_type")
+            }
+            XCTAssertFalse(try FaberSermo.open(route, opener: ["", "svc", "acct", "@test/kc:cb"]).readBool())
+            XCTAssertFalse(try FaberSermo.open(route, opener: ["id", "svc", "acct", "   "]).readBool())
+        }
+    }
+
+    @MainActor
+    func testLiveCheckedKeychainRoutesRoundTripIfAvailable() throws {
+        FaberSermo.reset()
+        FaberAppleKeychain.resetPendingLookups()
+        let service = "org.faberlang.apple.tests.checked.routes.\(UUID().uuidString)"
+        let account = "disposable-route-token"
+        defer {
+            _ = FaberAppleKeychain.delete(service: service, account: account)
+            FaberAppleKeychain.resetPendingLookups()
+            FaberSermo.reset()
+        }
+
+        let host = FaberAppleHost()
+        host.install()
+
+        let results = ResultRecorder<FaberAppleKeychainLookupResponse>()
+        var expectedCount = 0
+        var waitExp: XCTestExpectation?
+        FaberSermo.registerRoute("@test/kc:live") { opener in
+            let json = (opener as? String) ?? ""
+            if let decoded = FaberAppleKeychain.decodeLookupResponse(json) {
+                results.append(decoded)
+            }
+            if results.values.count == expectedCount {
+                waitExp?.fulfill()
+            }
+            return nil
+        }
+
+        func fetchPair(_ prefix: String) throws -> (read: FaberAppleKeychainLookupResponse, exists: FaberAppleKeychainLookupResponse) {
+            let start = results.values.count
+            expectedCount = start + 2
+            let exp = expectation(description: "live pair \(prefix)")
+            waitExp = exp
+            XCTAssertTrue(try FaberSermo.open("apple:keychain/exists_checked", opener: ["\(prefix)-exists", service, account, "@test/kc:live"]).readBool())
+            XCTAssertTrue(try FaberSermo.open("@faberlang/apple:keychain/get_checked", opener: ["\(prefix)-get", service, account, "@test/kc:live"]).readBool())
+            wait(for: [exp], timeout: 3.0)
+            let batch = results.values.suffix(2)
+            let read = try XCTUnwrap(batch.first(where: { $0.id == "\(prefix)-get" }))
+            let exists = try XCTUnwrap(batch.first(where: { $0.id == "\(prefix)-exists" }))
+            return (read, exists)
+        }
+
+        let initial = try fetchPair("initial")
+        if initial.exists.status == "error" {
+            throw XCTSkip("Keychain unavailable in this unsigned/headless test environment")
+        }
+        XCTAssertEqual(initial.exists, .exists(id: "initial-exists", result: .missing))
+        XCTAssertEqual(initial.read, .read(id: "initial-get", result: .missing))
+
+        guard FaberAppleKeychain.set(service: service, account: account, secret: "") else {
+            throw XCTSkip("Keychain write unavailable in this unsigned/headless test environment")
+        }
+        let empty = try fetchPair("empty")
+        XCTAssertEqual(empty.exists, .exists(id: "empty-exists", result: .exists))
+        XCTAssertEqual(empty.read, .read(id: "empty-get", result: .ok("")))
+
+        let synthetic = "synthetic-route-secret-café\nline2"
+        XCTAssertTrue(FaberAppleKeychain.set(service: service, account: account, secret: synthetic))
+        let stored = try fetchPair("stored")
+        XCTAssertEqual(stored.exists, .exists(id: "stored-exists", result: .exists))
+        XCTAssertEqual(stored.read, .read(id: "stored-get", result: .ok(synthetic)))
+
+        XCTAssertTrue(FaberAppleKeychain.delete(service: service, account: account))
+        let deleted = try fetchPair("deleted")
+        XCTAssertEqual(deleted.exists, .exists(id: "deleted-exists", result: .missing))
+        XCTAssertEqual(deleted.read, .read(id: "deleted-get", result: .missing))
     }
 }

@@ -9,6 +9,8 @@ answer 'apple:fs/read_text_checked' (string path) external → string
 answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
 answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
 answer 'apple:ios/share' (list<string> args) external → string
+answer 'apple:keychain/get_checked' (list<string> args) external → bool
+answer 'apple:keychain/exists_checked' (list<string> args) external → bool
 
 @ public
 fn read_text(string path) → string {
@@ -39,4 +41,14 @@ fn share(
     string callback_route
 ) → string {
     return call 'apple:ios/share' ([id, scene_id, text, url, callback_route]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn keychain_get_checked(string id, string service, string account, string callback_route) → bool {
+    return call 'apple:keychain/get_checked' ([id, service, account, callback_route]) ⊥ false
+}
+
+@ public
+fn keychain_exists_checked(string id, string service, string account, string callback_route) → bool {
+    return call 'apple:keychain/exists_checked' ([id, service, account, callback_route]) ⊥ false
 }

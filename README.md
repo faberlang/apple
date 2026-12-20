@@ -9,7 +9,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:os/*` & `apple:macos/power/*`: `home_dir`, `env`, `now_secs`, `now_ms`, `log`, `platform`, `device_model`, `power/source`
   - `apple:fs/*`: `read_text`, `read_text_checked`, `write_text`, `exists`, `documents_dir`, `caches_dir`, `app_support_dir`, `list_dir`, `is_dir`, `mkdir_all`, `remove`
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
-  - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get`, `set`, `delete`, `exists`)
+  - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get_checked`, `exists_checked`, `set`, `delete`; legacy blocking `get`, `exists`)
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
   - `apple:url/open`: system URL opening (macOS `NSWorkspace` / iOS, tvOS, visionOS `UIApplication`)
   - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
@@ -98,6 +98,42 @@ Connections reporting `"open"` or `"connecting"` are left untouched; any connect
 - **No-host fallback:** `read_text_checked` in `src/fs.fab` falls back to `"error\nhost unavailable"` when no host is installed or the route faults, so callers never mistake an unavailable host for an empty or missing file.
 - **Swift helper:** `FaberAppleFSReadResult.parse(_:)` decodes the canonical wire payload and returns `nil` for malformed or ambiguous strings (such as `""`, `"ok"`, `"missing\n"`, or `"error"`).
 - **Legacy compatibility:** `apple:fs/read_text` (returns `""` on failure) and atomic `apple:fs/write_text` are preserved unchanged.
+
+## Checked Async Keychain Lookups (`apple:keychain/get_checked`, `apple:keychain/exists_checked`)
+
+Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** via `src/keychain.fab`, `FaberAppleKeychain`, `FaberAppleEvents`, and `FaberAppleHost` (both short `apple:keychain/...` and canonical `@faberlang/apple:keychain/...` names).
+
+| Route | Opener payload | Return | Faber wrapper (`src/keychain.fab`) |
+| --- | --- | --- | --- |
+| `apple:keychain/get_checked` | `[id, service, account, callback_route]` (`list<string>`) | `bool` | `get_checked(string id, string service, string account, string callback_route) → bool` |
+| `apple:keychain/exists_checked` | `[id, service, account, callback_route]` (`list<string>`) | `bool` | `exists_checked(string id, string service, string account, string callback_route) → bool` |
+
+- **Non-blocking worker execution & `@MainActor` delivery:** Both routes construct and execute `Security.framework` queries on a concurrent background worker queue (never blocking the UI or main actor), then deliver exactly one correlated reply per accepted request serially on `@MainActor` through `FaberAppleEvents.dispatch`. `exists_checked` never sets `kSecReturnData` and never decodes secret bytes.
+- **Request correlation & lossless JSON payload:** Callback routes receive a deterministic sorted-key JSON string (`FaberAppleKeychainLookupResponse`, decodable via `FaberAppleKeychain.decodeLookupResponse(_:)` or `apple:json/*`). Overlapping requests (even with identical caller `id` values) are tracked by unique internal tokens so each preserves its `id` and delivers exactly once.
+  - `get_checked` found (including empty `""`): `{"id":"...","operation":"get","status":"ok","value":"..."}` (`"value":""` is preserved and distinct from missing; newlines, tabs, quotes, backslashes, NUL bytes, Unicode, and literal `"missing"` / `"error"` round-trip verbatim).
+  - `get_checked` missing (`errSecItemNotFound` only): `{"id":"...","operation":"get","status":"missing"}` (`value` omitted).
+  - `exists_checked` found: `{"exists":true,"id":"...","operation":"exists","status":"ok"}` (`value` omitted).
+  - `exists_checked` missing (`errSecItemNotFound` only): `{"exists":false,"id":"...","operation":"exists","status":"missing"}` (`value` omitted).
+  - Either route on failure: `{"error":"<non-secret>","error_kind":"<kind>","id":"...","operation":"get|exists","os_status":<int>,"status":"error"}` (`os_status` omitted when no `OSStatus` applies; `value` and `exists` always omitted).
+- **Failure classification & secret hygiene:**
+  - `error_kind` values are `invalid_query`, `unavailable`, `locked`, `denied`, `invalid_data`, and `status`. **Only `errSecItemNotFound` produces `status: "missing"`.** Locked (`errSecInteractionNotAllowed`, `errSecInteractionRequired`), permission/entitlement (`errSecAuthFailed`, `errSecMissingEntitlement`, `errSecUserCanceled`), decode/invalid UTF-8, and provider errors always produce `status: "error"` and must never be treated as logout or absence.
+  - Wrong opener types throw `FaberSermoFault(kind: "wrong_type")`; lists with fewer than four elements throw `FaberSermoFault(kind: "invalid_argument")`; blank/whitespace `id` or `callback_route` returns `false` synchronously without scheduling work or emitting a callback.
+  - Blank/whitespace `service` or `account` with a valid `id` and `callback_route` returns `true` and delivers `status: "error"`, `error_kind: "invalid_query"` asynchronously.
+  - With no host installed, direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")` and `src/keychain.fab` wrappers fall back to `false`.
+  - Secret bytes are never embedded in error messages, JSON error envelopes, or `FaberAppleEvents` fault logs. Callback handlers must likewise avoid logging their payload or echoing secret values in thrown errors.
+- **Teardown & late-event suppression:** Call `FaberAppleKeychain.resetPendingLookups()` on sign-out, teardown, or between tests. In-flight lookups are prevented from enqueueing replies after reset, and replies already queued onto `@MainActor` are dropped before invoking `FaberSermo.answer`.
+- **Legacy synchronous deprecation:** `apple:keychain/get` and `apple:keychain/exists` remain implemented for source compatibility, but are deprecated for blocking UI / main-actor use (`@ faber deprecated` in `src/keychain.fab`, `@available(*, deprecated, ...)` on `FaberAppleKeychain.get` / `exists`, and deprecation notes on `FaberAppleHost`). Migrate UI/main-actor reads to `get_checked` / `exists_checked`.
+
+### Simulation vs. Signed-Device Lock-State Verification
+
+- **Simulated / automated evidence (`FaberAppleKeychainTests`, `HostProbeFixture`, CI):** Unit tests and the macOS/Simulator suites exercise delayed worker execution, non-blocking main-actor progress, overlapping correlation IDs, empty/Unicode/control-character fidelity, strict UTF-8 rejection, `errSecInteractionNotAllowed` / `errSecMissingEntitlement` / `errSecNotAvailable` classification via the injectable `QueryExecutor` seam, malformed input handling, unavailable-host behavior, deterministic teardown/late-event suppression, and a live disposable round trip when the host environment permits Keychain writes. **Injected status codes and Simulator runs do not prove physical device Secure Enclave or lock-state enforcement.**
+- **Signed physical device verification (manual release/device check):**
+  1. Build and sign a minimal iOS test app linking `FaberApple` and `FaberRuntime` with a provisioning profile that enables Keychain access.
+  2. Write a disposable item using `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (for testing lock state) under a dedicated test `service`/`account`.
+  3. While unlocked, invoke `apple:keychain/exists_checked` and `apple:keychain/get_checked` and confirm `status: "ok"` with the expected `exists: true` / `value`.
+  4. Lock the device and trigger a background task or delayed lookup while locked (no user interaction allowed). Confirm both routes deliver `status: "error"`, `error_kind: "locked"`, `os_status: -25308` (`errSecInteractionNotAllowed`) without blocking the UI, logging the secret, or transitioning app state to signed-out/missing.
+  5. Unlock the device, repeat both lookups, confirm `status: "ok"` returns the intact secret, and delete the disposable item afterward (confirming `status: "missing"`).
+  6. For pre-first-unlock verification on `kSecAttrAccessibleAfterFirstUnlock` items (used by `FaberAppleKeychain.set`), reboot the signed device without entering the passcode and verify background behavior similarly reports `error_kind: "locked"` rather than `"missing"`.
 
 ## iOS Scene Presentation Anchors
 

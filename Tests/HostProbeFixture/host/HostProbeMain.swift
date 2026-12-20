@@ -1,6 +1,9 @@
 import Foundation
 import FaberApple
 import FaberRuntime
+#if canImport(Security)
+import Security
+#endif
 
 /// Conform the real `FaberAppleHost` directly to the generated `FaberHost` protocol.
 extension FaberAppleHost: FaberHost {}
@@ -97,7 +100,9 @@ struct HostProbeCLI {
         func record(_ label: String, _ body: () throws -> Void) {
             FaberSermo.reset()
             FaberAppleApp.resetLifecycle()
+            FaberAppleKeychain.resetPendingLookups()
             defer {
+                FaberAppleKeychain.resetPendingLookups()
                 FaberAppleApp.resetLifecycle()
                 FaberSermo.reset()
             }
@@ -229,6 +234,12 @@ struct HostProbeCLI {
             $0.name == "apple:app/subscribe_lifecycle" || $0.name == "apple:app/unsubscribe_lifecycle"
         }) {
             verifyLifecycleCallbackMatrix(context: context, record: record)
+        }
+
+        if selectedCases.contains(where: {
+            $0.name == "apple:keychain/get_checked" || $0.name == "apple:keychain/exists_checked"
+        }) {
+            verifyKeychainCheckedMatrix(context: context, record: record)
         }
 
         if failed > 0 {
@@ -414,6 +425,82 @@ struct HostProbeCLI {
                         },
                         readResult: { sermo in
                             try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:keychain/get_checked",
+                shortRoute: "apple:keychain/get_checked",
+                canonicalRoute: "@faberlang/apple:keychain/get_checked",
+                answerRoute: "@faberlang/apple-host-probe:keychain_get_checked",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let reqID = "probe-kc-get"
+                    let service = "org.faberlang.probe.keychain.\(UUID().uuidString)"
+                    let account = "probe-acct"
+                    let cbRoute = "@faberlang/apple-host-probe:kc_get_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: [reqID, service, account, cbRoute],
+                        invokeWrapper: {
+                            String(probe_keychain_get_checked(
+                                id: reqID,
+                                service: service,
+                                account: account,
+                                callback_route: cbRoute
+                            ))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:keychain_get_checked",
+                                opener: [reqID, service, account, cbRoute]
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:keychain/exists_checked",
+                shortRoute: "apple:keychain/exists_checked",
+                canonicalRoute: "@faberlang/apple:keychain/exists_checked",
+                answerRoute: "@faberlang/apple-host-probe:keychain_exists_checked",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let reqID = "probe-kc-exists"
+                    let service = "org.faberlang.probe.keychain.\(UUID().uuidString)"
+                    let account = "probe-acct"
+                    let cbRoute = "@faberlang/apple-host-probe:kc_exists_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: [reqID, service, account, cbRoute],
+                        invokeWrapper: {
+                            String(probe_keychain_exists_checked(
+                                id: reqID,
+                                service: service,
+                                account: account,
+                                callback_route: cbRoute
+                            ))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:keychain_exists_checked",
+                                opener: [reqID, service, account, cbRoute]
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
                         }
                     )
                 }
@@ -766,6 +853,322 @@ struct HostProbeCLI {
                     }
                 }
             }
+        }
+    }
+
+    private static func verifyKeychainCheckedMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class FakeKeychainHost: FaberAppleHost, @unchecked Sendable {
+            let lock = NSLock()
+            var handler: @Sendable ([String: Any], Bool) -> FaberAppleKeychainQueryResponse
+
+            init(
+                defaultsSuiteName: String,
+                handler: @escaping @Sendable ([String: Any], Bool) -> FaberAppleKeychainQueryResponse
+            ) {
+                self.handler = handler
+                super.init(defaultsSuiteName: defaultsSuiteName)
+            }
+
+            override func apple_keychain_get_checked(_ args: [String]) throws -> Bool {
+                guard args.count >= 4 else {
+                    throw FaberSermoFault(
+                        kind: "invalid_argument",
+                        message: "apple:keychain/get_checked expects [id, service, account, callbackRoute]"
+                    )
+                }
+                let exec = handler
+                return FaberAppleKeychain.getChecked(
+                    id: args[0],
+                    service: args[1],
+                    account: args[2],
+                    callbackRoute: args[3],
+                    executor: exec
+                )
+            }
+
+            override func apple_keychain_exists_checked(_ args: [String]) throws -> Bool {
+                guard args.count >= 4 else {
+                    throw FaberSermoFault(
+                        kind: "invalid_argument",
+                        message: "apple:keychain/exists_checked expects [id, service, account, callbackRoute]"
+                    )
+                }
+                let exec = handler
+                return FaberAppleKeychain.existsChecked(
+                    id: args[0],
+                    service: args[1],
+                    account: args[2],
+                    callbackRoute: args[3],
+                    executor: exec
+                )
+            }
+        }
+
+        final class CallbackCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [(payload: String, onMain: Bool)] = []
+
+            func append(_ payload: String) {
+                lock.lock()
+                items.append((payload: payload, onMain: Thread.isMainThread))
+                lock.unlock()
+            }
+
+            var all: [(payload: String, onMain: Bool)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return items.count
+            }
+
+            func clear() {
+                lock.lock()
+                items.removeAll()
+                lock.unlock()
+            }
+        }
+
+        func pumpMain(until predicate: () -> Bool, timeout: TimeInterval = 3.0) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !predicate() && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            try expect(predicate(), "timed out waiting for main-actor keychain callback(s)")
+        }
+
+        let statusSuccess: Int32 = 0
+        let statusNotFound: Int32 = -25300
+        let statusLocked: Int32 = -25308
+        let statusDenied: Int32 = -34018
+        let statusUnavailable: Int32 = -25291
+        let richSecret = "line1\nline2\t\"quoted\"\\slash\0nul «§» Café 🚀"
+        let sentinel = "synthetic-never-leak-\(UUID().uuidString)"
+
+        record("apple:keychain/checked :: matrix-generated-outcomes-and-malformed") {
+            let fakeHost = FakeKeychainHost(defaultsSuiteName: context.suiteName) { query, expectsData in
+                #if canImport(Security)
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                #else
+                let account = (query["acct"] as? String) ?? ""
+                #endif
+                switch account {
+                case "empty":
+                    return FaberAppleKeychainQueryResponse(
+                        status: statusSuccess,
+                        payload: expectsData ? .data(Data()) : .none
+                    )
+                case "rich":
+                    return FaberAppleKeychainQueryResponse(
+                        status: statusSuccess,
+                        payload: expectsData ? .data(Data(richSecret.utf8)) : .none
+                    )
+                case "literal-missing":
+                    return FaberAppleKeychainQueryResponse(
+                        status: statusSuccess,
+                        payload: expectsData ? .data(Data("missing".utf8)) : .none
+                    )
+                case "missing":
+                    return FaberAppleKeychainQueryResponse(status: statusNotFound, payload: .none)
+                case "locked":
+                    return FaberAppleKeychainQueryResponse(status: statusLocked, payload: .none)
+                case "denied":
+                    return FaberAppleKeychainQueryResponse(status: statusDenied, payload: .none)
+                case "unavailable":
+                    return FaberAppleKeychainQueryResponse(status: statusUnavailable, payload: .none)
+                case "bad-utf8":
+                    return FaberAppleKeychainQueryResponse(
+                        status: statusSuccess,
+                        payload: expectsData ? .data(Data(sentinel.utf8) + Data([0xff])) : .none
+                    )
+                default:
+                    return FaberAppleKeychainQueryResponse(status: statusNotFound, payload: .none)
+                }
+            }
+
+            let cap = CallbackCapture()
+            faberInstallRoutes()
+            installFaberHost(fakeHost)
+            FaberSermo.registerRoute("@test/probe:kc_cb") { opener in
+                cap.append((opener as? String) ?? "")
+                return nil
+            }
+
+            let cases: [(id: String, acct: String)] = [
+                ("g-empty", "empty"),
+                ("g-rich", "rich"),
+                ("g-lit-missing", "literal-missing"),
+                ("g-missing", "missing"),
+                ("g-locked", "locked"),
+                ("g-denied", "denied"),
+                ("g-unavail", "unavailable"),
+                ("g-bad-utf8", "bad-utf8"),
+                ("g-bad-query", "   "),
+            ]
+            for entry in cases {
+                try expect(
+                    probe_keychain_get_checked(
+                        id: entry.id,
+                        service: "org.faberlang.probe",
+                        account: entry.acct,
+                        callback_route: "@test/probe:kc_cb"
+                    ),
+                    "get_checked(\(entry.id)) should enqueue"
+                )
+            }
+            for entry in cases {
+                try expect(
+                    probe_keychain_exists_checked(
+                        id: "e-" + entry.id,
+                        service: "org.faberlang.probe",
+                        account: entry.acct,
+                        callback_route: "@test/probe:kc_cb"
+                    ),
+                    "exists_checked(\(entry.id)) should enqueue"
+                )
+            }
+            try pumpMain(until: { cap.count == cases.count * 2 })
+            try expect(cap.all.allSatisfy(\.onMain), "all keychain callbacks must execute on main thread")
+
+            var byID: [String: FaberAppleKeychainLookupResponse] = [:]
+            for item in cap.all {
+                guard let decoded = FaberAppleKeychain.decodeLookupResponse(item.payload) else {
+                    throw ProbeError(message: "failed to decode callback payload: \(item.payload)")
+                }
+                try expect(!item.payload.contains(sentinel), "callback payload leaked secret bytes")
+                try expect(byID[decoded.id] == nil, "duplicate callback delivered for id \(decoded.id)")
+                byID[decoded.id] = decoded
+            }
+
+            try expect(byID["g-empty"]?.status == "ok" && byID["g-empty"]?.value == "", "empty secret must survive")
+            try expect(byID["g-rich"]?.status == "ok" && byID["g-rich"]?.value == richSecret, "rich secret must survive")
+            try expect(byID["g-lit-missing"]?.status == "ok" && byID["g-lit-missing"]?.value == "missing", "literal 'missing' must stay ok")
+            try expect(byID["g-missing"]?.status == "missing" && byID["g-missing"]?.value == nil, "missing must omit value")
+            try expect(byID["g-locked"]?.status == "error" && byID["g-locked"]?.errorKind == "locked", "locked must be error")
+            try expect(byID["g-denied"]?.status == "error" && byID["g-denied"]?.errorKind == "denied", "denied must be error")
+            try expect(byID["g-unavail"]?.status == "error" && byID["g-unavail"]?.errorKind == "unavailable", "unavailable must be error")
+            try expect(byID["g-bad-utf8"]?.status == "error" && byID["g-bad-utf8"]?.errorKind == "invalid_data", "bad utf-8 must be error")
+            try expect(byID["g-bad-query"]?.status == "error" && byID["g-bad-query"]?.errorKind == "invalid_query", "blank account must be invalid_query")
+
+            try expect(byID["e-g-empty"]?.status == "ok" && byID["e-g-empty"]?.exists == true, "exists empty must be ok/true")
+            try expect(byID["e-g-missing"]?.status == "missing" && byID["e-g-missing"]?.exists == false, "exists missing must be missing/false")
+            try expect(byID["e-g-locked"]?.status == "error" && byID["e-g-locked"]?.errorKind == "locked", "exists locked must be error")
+            try expect(byID["e-g-denied"]?.status == "error" && byID["e-g-denied"]?.errorKind == "denied", "exists denied must be error")
+            try expect(byID["e-g-unavail"]?.status == "error" && byID["e-g-unavail"]?.errorKind == "unavailable", "exists unavailable must be error")
+            try expect(byID["e-g-bad-utf8"]?.status == "ok" && byID["e-g-bad-utf8"]?.exists == true, "exists must ignore invalid payload bytes")
+            try expect(byID["e-g-bad-query"]?.status == "error" && byID["e-g-bad-query"]?.errorKind == "invalid_query", "exists blank account must be invalid_query")
+
+            // Blank id / callback_route rejected synchronously without scheduling callbacks.
+            cap.clear()
+            try expect(!probe_keychain_get_checked(id: "  ", service: "svc", account: "empty", callback_route: "@test/probe:kc_cb"), "blank id rejected")
+            try expect(!probe_keychain_get_checked(id: "r1", service: "svc", account: "empty", callback_route: "  "), "blank route rejected")
+            try expect(!probe_keychain_exists_checked(id: "", service: "svc", account: "empty", callback_route: "@test/probe:kc_cb"), "blank exists id rejected")
+            try expect(!probe_keychain_exists_checked(id: "r2", service: "svc", account: "empty", callback_route: ""), "blank exists route rejected")
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            try expect(cap.count == 0, "blank id/route must not emit callbacks")
+
+            // Malformed arity and opener type fail closed on generated binding.
+            for route in ["@faberlang/apple:keychain/get_checked", "@faberlang/apple:keychain/exists_checked"] {
+                for badArgs in [[], ["a"], ["a", "b"], ["a", "b", "c"]] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(route, opener: badArgs).readBool()
+                    }
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(route, opener: nil).readBool()
+                }
+            }
+        }
+
+        record("apple:keychain/checked :: matrix-dynamic-short-and-canonical-and-teardown") {
+            let gate = DispatchSemaphore(value: 0)
+            let entered = DispatchSemaphore(value: 0)
+            let fakeHost = FakeKeychainHost(defaultsSuiteName: context.suiteName) { query, expectsData in
+                #if canImport(Security)
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                #else
+                let account = (query["acct"] as? String) ?? ""
+                #endif
+                if account == "delayed" {
+                    entered.signal()
+                    gate.wait()
+                }
+                return FaberAppleKeychainQueryResponse(
+                    status: statusSuccess,
+                    payload: expectsData ? .data(Data("ok-\(account)".utf8)) : .none
+                )
+            }
+            let cap = CallbackCapture()
+            fakeHost.install()
+            FaberSermo.registerRoute("@test/probe:kc_dyn") { opener in
+                cap.append((opener as? String) ?? "")
+                return nil
+            }
+
+            // Short and canonical dynamic dispatch return actual callbacks on main actor.
+            let routes: [(route: String, id: String, operation: String)] = [
+                ("apple:keychain/get_checked", "short-get", "get"),
+                ("@faberlang/apple:keychain/get_checked", "canon-get", "get"),
+                ("apple:keychain/exists_checked", "short-exists", "exists"),
+                ("@faberlang/apple:keychain/exists_checked", "canon-exists", "exists"),
+            ]
+            for entry in routes {
+                for badArgs in [[], ["a", "b", "c"]] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(entry.route, opener: badArgs).readBool()
+                    }
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(entry.route, opener: 99).readBool()
+                }
+                let ok = try FaberSermo.open(
+                    entry.route,
+                    opener: [entry.id, "org.faberlang.probe", "fast", "@test/probe:kc_dyn"]
+                ).readBool()
+                try expect(ok, "\(entry.route) must return true")
+            }
+            try pumpMain(until: { cap.count == routes.count })
+            try expect(cap.all.allSatisfy(\.onMain), "dynamic callbacks must run on main thread")
+            var dynByID: [String: FaberAppleKeychainLookupResponse] = [:]
+            for item in cap.all {
+                guard let decoded = FaberAppleKeychain.decodeLookupResponse(item.payload) else {
+                    throw ProbeError(message: "failed to decode dynamic callback payload: \(item.payload)")
+                }
+                try expect(dynByID[decoded.id] == nil, "duplicate dynamic callback for \(decoded.id)")
+                dynByID[decoded.id] = decoded
+            }
+            for entry in routes {
+                guard let resp = dynByID[entry.id] else {
+                    throw ProbeError(message: "missing dynamic callback for \(entry.id)")
+                }
+                try expectEqual(resp.operation, entry.operation)
+                try expectEqual(resp.status, "ok")
+                if entry.operation == "get" {
+                    try expect(resp.value == "ok-fast", "unexpected value for \(entry.id)")
+                } else {
+                    try expect(resp.exists == true, "unexpected exists for \(entry.id)")
+                }
+            }
+
+            // Delayed lookup dropped on teardown (resetPendingLookups).
+            cap.clear()
+            let enqueued = try FaberSermo.open(
+                "apple:keychain/get_checked",
+                opener: ["late-id", "org.faberlang.probe", "delayed", "@test/probe:kc_dyn"]
+            ).readBool()
+            try expect(enqueued, "delayed lookup must enqueue")
+            try expect(entered.wait(timeout: .now() + .seconds(2)) == .success, "worker should enter executor")
+            FaberAppleKeychain.resetPendingLookups()
+            gate.signal()
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.08))
+            try expect(cap.count == 0, "teardown must drop late callback")
         }
     }
 }
