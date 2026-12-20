@@ -473,6 +473,8 @@ faber check --package . && faber test --forbid-only .
 ./scripta/build --target simulator
 ```
 
+Defaults remain strictly unsigned with no team, provisioning, or device access. For explicit opt-in physical-device signing, `-allowProvisioningUpdates`, and `xcrun devicectl` install/launch workflows (TestFlight and distribution automation are out of scope), see [docs/ios-device-deployment.md](docs/ios-device-deployment.md).
+
 **Optional runtime Metal shaders:** The generated `host/project.yml` excludes `*.metal`, `**/*.metal`, `Shaders`, and `Shaders/**` from default compilation so builds require no Metal compiler toolchain. To bundle runtime-compiled `.metal` sources later, attach a non-`Resources` folder reference (such as `Shaders/` or `AppAssets/`) with `type: folder` and `buildPhase: resources`—never name a top-level iOS `.app` folder reference `Resources/`.
 
 ## Supported Platforms
@@ -548,7 +550,7 @@ See [docs/json-read-benchmark.md](docs/json-read-benchmark.md) for methodology, 
 
 ### 3. Full iOS Simulator Round Trip (and CI)
 
-Running the full Simulator suite requires Xcode (`xcodebuild`), `xcrun simctl`, `xcodegen`, `python3`, and an installed iOS 18+ Simulator runtime with an available iPhone simulator device. No signing identities, provisioning profiles, or physical devices are required.
+Running the full Simulator suite requires Xcode (`xcodebuild`), `xcrun simctl`, `xcodegen`, `python3`, and an installed iOS 18+ Simulator runtime with an available iPhone simulator device. No signing identities, provisioning profiles, or physical devices are required. For explicit opt-in physical-device deployment and capabilities requiring hardware verification, see [docs/ios-device-deployment.md](docs/ios-device-deployment.md).
 
 ```bash
 # Run unit tests for the simulator selector and smoke orchestration (no simulator required)

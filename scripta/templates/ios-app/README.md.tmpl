@@ -63,6 +63,49 @@ xcodebuild \
   build
 ```
 
+## Physical Device Deployment (Explicit Opt-In)
+
+`./scripta/build` and `host/project.yml` never configure signing defaults, never pass `-allowProvisioningUpdates`, and never invoke `xcrun devicectl`. To install on a physical device you control, opt in explicitly with placeholders (do not commit team IDs, device UDIDs, or credentials):
+
+1. **Discover and select one device explicitly:**
+   ```bash
+   xcrun devicectl list devices
+   # Or versioned JSON:
+   xcrun devicectl list devices --json-output - --omit-deprecated-fields-in-json
+
+   DEVICE_ID="<DEVICE_ID>"
+   APPLE_TEAM_ID="<APPLE_TEAM_ID>"
+   ```
+2. **Prepare the generated project:**
+   ```bash
+   faber check --package .
+   faber test --forbid-only .
+   faber emit --package -t swift --library . -o host/GeneratedFaber.swift
+   xcodegen generate --spec host/project.yml --project host
+   ```
+3. **Build signed for `iphoneos` (automatic signing shown; omit `-allowProvisioningUpdates` when profiles are already installed locally):**
+   ```bash
+   xcodebuild \
+     -project "host/{{SWIFT_NAME}}.xcodeproj" \
+     -scheme "{{SWIFT_NAME}}" \
+     -configuration Debug \
+     -destination "platform=iOS,id=${DEVICE_ID}" \
+     -derivedDataPath "./DerivedData" \
+     "PRODUCT_BUNDLE_IDENTIFIER={{BUNDLE_ID}}" \
+     "DEVELOPMENT_TEAM=${APPLE_TEAM_ID}" \
+     CODE_SIGN_STYLE=Automatic \
+     -allowProvisioningUpdates \
+     build
+   ```
+   Product path: `./DerivedData/Build/Products/Debug-iphoneos/{{SWIFT_NAME}}.app`
+4. **Install and launch explicitly on the trusted, unlocked device (Developer Mode enabled):**
+   ```bash
+   xcrun devicectl device install app --device "$DEVICE_ID" "./DerivedData/Build/Products/Debug-iphoneos/{{SWIFT_NAME}}.app"
+   xcrun devicectl device process launch --device "$DEVICE_ID" "{{BUNDLE_ID}}"
+   ```
+
+The commands above reflect a CLI help review against `xcodebuild` and `xcrun devicectl`; run them interactively against a real paired device for hardware verification. TestFlight and distribution automation are out of scope. See the full guide for manual signing, pairing/provisioning failure remediation, and capabilities requiring physical hardware verification: [ios-device-deployment.md](https://github.com/faberlang/apple/blob/main/docs/ios-device-deployment.md).
+
 ## Optional Runtime Metal Shaders
 
 `host/project.yml` excludes `*.metal`, `**/*.metal`, `Shaders`, and `Shaders/**` from default source discovery so Xcode does **not** invoke `CompileMetalFile`. The default app builds cleanly with no Metal compiler toolchain dependency.
