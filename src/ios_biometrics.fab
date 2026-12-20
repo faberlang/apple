@@ -1,0 +1,18 @@
++++ toml
+locale = "en"
+
++++ faber
+# iOS biometric capability query (`apple:ios/biometrics/*`) backed by
+# LocalAuthentication (`LAContext`), implemented by `FaberAppleHost` / `FaberAppleBiometrics`.
+#
+# iOS-only: returns status "unsupported" on macOS and other non-iOS Apple platforms.
+# Capability queries never evaluate a prompt or grant access ("authenticated": false).
+# Consuming iOS apps that evaluate Face ID must declare NSFaceIDUsageDescription
+# in Info.plist.
+
+answer 'apple:ios/biometrics/availability' () external → string
+
+@ public
+fn availability() → string {
+    return call 'apple:ios/biometrics/availability' ⊥ «{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}»
+}

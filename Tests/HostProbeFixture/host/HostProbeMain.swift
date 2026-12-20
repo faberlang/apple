@@ -52,7 +52,28 @@ struct RouteProbeCase {
     let answerRoute: String
     let wrapperFallback: String
     let wrongOpener: Any?
+    let expectsGeneratedOpenerValidation: Bool
     let prepare: (RouteProbeContext) throws -> RouteProbeExecution
+
+    init(
+        name: String,
+        shortRoute: String,
+        canonicalRoute: String,
+        answerRoute: String,
+        wrapperFallback: String,
+        wrongOpener: Any?,
+        expectsGeneratedOpenerValidation: Bool = true,
+        prepare: @escaping (RouteProbeContext) throws -> RouteProbeExecution
+    ) {
+        self.name = name
+        self.shortRoute = shortRoute
+        self.canonicalRoute = canonicalRoute
+        self.answerRoute = answerRoute
+        self.wrapperFallback = wrapperFallback
+        self.wrongOpener = wrongOpener
+        self.expectsGeneratedOpenerValidation = expectsGeneratedOpenerValidation
+        self.prepare = prepare
+    }
 }
 
 @main
@@ -152,13 +173,15 @@ struct HostProbeCLI {
                 try expectEqual(actual, execution.expected)
             }
 
-            // 3. Generated `installFaberHost` rejects a wrong opener type.
-            record("\(probeCase.name) :: generated-wrong-opener") {
-                installFaberHost(host)
-                try expectFault(kind: "wrong_type") {
-                    _ = try execution.readResult(
-                        FaberSermo.open(probeCase.canonicalRoute, opener: probeCase.wrongOpener)
-                    )
+            // 3. Generated `installFaberHost` rejects a wrong opener type (for opener-taking routes).
+            if probeCase.expectsGeneratedOpenerValidation {
+                record("\(probeCase.name) :: generated-wrong-opener") {
+                    installFaberHost(host)
+                    try expectFault(kind: "wrong_type") {
+                        _ = try execution.readResult(
+                            FaberSermo.open(probeCase.canonicalRoute, opener: probeCase.wrongOpener)
+                        )
+                    }
                 }
             }
 
@@ -267,6 +290,10 @@ struct HostProbeCLI {
             $0.name == "apple:net/subscribe" || $0.name == "apple:net/unsubscribe"
         }) {
             verifyNetMatrix(context: context, record: record)
+        }
+
+        if selectedCases.contains(where: { $0.name == "apple:ios/biometrics/availability" }) {
+            verifyIOSBiometricsMatrix(context: context, record: record)
         }
 
         if failed > 0 {
@@ -750,6 +777,34 @@ struct HostProbeCLI {
                         },
                         readResult: { sermo in
                             String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:ios/biometrics/availability",
+                shortRoute: "apple:ios/biometrics/availability",
+                canonicalRoute: "@faberlang/apple:ios/biometrics/availability",
+                answerRoute: "@faberlang/apple-host-probe:ios_biometrics_availability",
+                wrapperFallback: #"{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}"#,
+                wrongOpener: 42,
+                expectsGeneratedOpenerValidation: false,
+                prepare: { _ in
+                    let expected = FaberAppleBiometrics.availability().json
+                    return RouteProbeExecution(
+                        expected: expected,
+                        validOpener: nil,
+                        invokeWrapper: {
+                            probe_ios_biometrics_availability()
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer("@faberlang/apple-host-probe:ios_biometrics_availability") as? String else {
+                                throw ProbeError(message: "answer route did not return String")
+                            }
+                            return value
+                        },
+                        readResult: { sermo in
+                            try sermo.readText()
                         }
                     )
                 }
@@ -1974,6 +2029,148 @@ struct HostProbeCLI {
                 try expect(try FaberSermo.open(pair.unsub, opener: pair.name).readBool(), "\(pair.unsub) must return true")
                 try expect(!(try FaberSermo.open(pair.unsub, opener: pair.name).readBool()), "\(pair.unsub) repeat must return false")
                 try expect(!FaberAppleNet.isMonitoring, "\(pair.unsub) must stop monitor")
+            }
+        }
+    }
+
+    private static func verifyIOSBiometricsMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class ProbeBiometricsContext: FaberAppleBiometricsContext, @unchecked Sendable {
+            private let lock = NSLock()
+            private let configuredType: FaberAppleBiometryType
+            private let configuredCanEvaluate: Bool
+            private let configuredError: NSError?
+            private var _canEvaluateCalls = 0
+            private var _evaluateCalls = 0
+
+            var canEvaluateCalls: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _canEvaluateCalls
+            }
+
+            var evaluateCalls: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _evaluateCalls
+            }
+
+            init(
+                biometryType: FaberAppleBiometryType,
+                canEvaluate: Bool,
+                error: NSError? = nil
+            ) {
+                self.configuredType = biometryType
+                self.configuredCanEvaluate = canEvaluate
+                self.configuredError = error
+            }
+
+            var biometryType: FaberAppleBiometryType { configuredType }
+
+            func canEvaluatePolicy(_ policy: FaberAppleBiometricsPolicy, error: inout NSError?) -> Bool {
+                lock.lock()
+                _canEvaluateCalls += 1
+                lock.unlock()
+                error = configuredError
+                return configuredCanEvaluate
+            }
+
+            func evaluatePolicy(
+                _ policy: FaberAppleBiometricsPolicy,
+                localizedReason: String,
+                reply: @escaping @Sendable (Bool, Error?) -> Void
+            ) {
+                lock.lock()
+                _evaluateCalls += 1
+                lock.unlock()
+                reply(false, FaberAppleBiometricsContextError(status: .unavailable, message: "unexpected prompt"))
+            }
+
+            func invalidate() {}
+        }
+
+        record("apple:ios/biometrics/availability :: matrix-platform-default") {
+            let raw = FaberAppleBiometrics.availabilityJSON()
+            guard let parsed = FaberAppleBiometricsAvailability.parse(raw) else {
+                throw ProbeError(message: "default payload failed to parse: \(String(reflecting: raw))")
+            }
+            try expect(!parsed.authenticated, "default payload must never set authenticated=true")
+            #if !os(iOS)
+            try expect(!parsed.available, "non-iOS default must not report available=true")
+            try expectEqual(parsed.status.rawValue, FaberAppleBiometricsStatus.unsupported.rawValue)
+            try expectEqual(parsed.biometryType.rawValue, FaberAppleBiometryType.none.rawValue)
+            #endif
+        }
+
+        let matrix: [(label: String, type: FaberAppleBiometryType, canEval: Bool, error: NSError?, available: Bool, status: FaberAppleBiometricsStatus)] = [
+            ("available-face-id", .faceID, true, nil, true, .available),
+            ("available-touch-id", .touchID, true, nil, true, .available),
+            ("available-unknown", .unknown, true, nil, true, .available),
+            ("not-available", .none, false, FaberAppleBiometricsContextError(status: .notAvailable, code: -6, message: "no hardware") as NSError, false, .notAvailable),
+            ("not-enrolled", .faceID, false, FaberAppleBiometricsContextError(status: .notEnrolled, code: -7, message: "not enrolled") as NSError, false, .notEnrolled),
+            ("passcode-not-set", .touchID, false, FaberAppleBiometricsContextError(status: .passcodeNotSet, code: -5, message: "passcode not set") as NSError, false, .passcodeNotSet),
+            ("lockout", .faceID, false, FaberAppleBiometricsContextError(status: .lockout, code: -8, message: "locked out") as NSError, false, .lockout),
+            ("other-unavailable", .faceID, false, FaberAppleBiometricsContextError(status: .unavailable, code: -9, message: "policy failed") as NSError, false, .unavailable),
+        ]
+
+        record("apple:ios/biometrics/availability :: matrix-generated-and-dynamic") {
+            for entry in matrix {
+                let fake = ProbeBiometricsContext(
+                    biometryType: entry.type,
+                    canEvaluate: entry.canEval,
+                    error: entry.error
+                )
+                let injectedHost = FaberAppleHost(
+                    defaultsSuiteName: context.suiteName,
+                    biometricsContextFactory: { fake }
+                )
+
+                FaberSermo.reset()
+                faberInstallRoutes()
+                installFaberHost(injectedHost)
+                let genRaw = probe_ios_biometrics_availability()
+                guard let genParsed = FaberAppleBiometricsAvailability.parse(genRaw) else {
+                    throw ProbeError(message: "\(entry.label): generated payload failed to parse: \(String(reflecting: genRaw))")
+                }
+                guard let answerRaw = try FaberSermo.answer("@faberlang/apple-host-probe:ios_biometrics_availability") as? String else {
+                    throw ProbeError(message: "\(entry.label): answer route did not return String")
+                }
+                try expectEqual(answerRaw, genRaw)
+
+                FaberSermo.reset()
+                injectedHost.install()
+                let shortRaw = try FaberSermo.open("apple:ios/biometrics/availability").readText()
+                let canonRaw = try FaberSermo.open("@faberlang/apple:ios/biometrics/availability").readText()
+                try expectEqual(shortRaw, genRaw)
+                try expectEqual(canonRaw, genRaw)
+
+                try expect(genParsed.available == entry.available, "\(entry.label): unexpected available=\(genParsed.available)")
+                try expectEqual(genParsed.status.rawValue, entry.status.rawValue)
+                try expectEqual(genParsed.biometryType.rawValue, entry.type.rawValue)
+                try expect(!genParsed.authenticated, "\(entry.label): authenticated must stay false")
+                try expect(fake.canEvaluateCalls == 4, "\(entry.label): expected 4 canEvaluatePolicy calls, got \(fake.canEvaluateCalls)")
+                try expect(fake.evaluateCalls == 0, "\(entry.label): capability check must never call evaluatePolicy")
+            }
+        }
+
+        record("apple:ios/biometrics/availability :: matrix-malformed-openers") {
+            context.host.install()
+            let malformedOpeners: [Any] = [42, "unexpected", ["extra"]]
+            for route in ["apple:ios/biometrics/availability", "@faberlang/apple:ios/biometrics/availability"] {
+                for bad in malformedOpeners {
+                    try expectFault(kind: "wrong_type") {
+                        _ = try FaberSermo.open(route, opener: bad).readText()
+                    }
+                }
+            }
+            let boxedNil: String? = nil
+            for route in ["apple:ios/biometrics/availability", "@faberlang/apple:ios/biometrics/availability"] {
+                let raw = try FaberSermo.open(route, opener: boxedNil as Any).readText()
+                guard FaberAppleBiometricsAvailability.parse(raw) != nil else {
+                    throw ProbeError(message: "boxed nil opener returned invalid payload: \(String(reflecting: raw))")
+                }
             }
         }
     }

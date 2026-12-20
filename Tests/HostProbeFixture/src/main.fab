@@ -180,3 +180,12 @@ fn probe_net_current() → string {
 answer 'probe:net_current' () → string {
     return probe_net_current()
 }
+
+@ public
+fn probe_ios_biometrics_availability() → string {
+    return apple.ios_biometrics_availability()
+}
+
+answer 'probe:ios_biometrics_availability' () → string {
+    return probe_ios_biometrics_availability()
+}
