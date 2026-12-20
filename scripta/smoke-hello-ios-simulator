@@ -1,0 +1,1258 @@
+#!/usr/bin/env python3
+"""Unattended Simulator smoke verification for examples/hello-ios.
+
+Selects an available iOS 18+ simulator by UDID, installs hello-ios under an
+isolated test bundle ID (default: org.faberlang.hello-ios.smoke), and proves:
+  1. Live heartbeat advances between observations, stops cleanly in background,
+     and resumes with a new generation and single timer ownership.
+  2. Adding and saving a run-unique note persists across `simctl terminate` and
+     a clean relaunch with no reinstall or reseeding.
+  3. Injecting raw invalid UTF-8 (`ff fe fd`) and separately a mixed valid +
+     malformed document triggers protected load, survives backgrounding,
+     termination, and relaunch with byte-for-byte preservation.
+
+All pass assertions use bounded polling of actual generated-state snapshots
+and raw on-disk bytes — never screenshots or fixed delays. Per-phase logs,
+snapshots, event traces, notes bytes, and screenshots are preserved as
+diagnostic artifacts on both success and failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import plistlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+DEFAULT_BUNDLE_ID = "org.faberlang.hello-ios.smoke"
+APP_STORAGE_DIR = "org.faberlang.hello-ios"
+NOTES_FILENAME = "notes.v1"
+SMOKE_SUBDIR = "hello-ios-smoke"
+BACKGROUND_BUNDLE_ID = "com.apple.Preferences"
+INVALID_UTF8_BYTES = b"\xff\xfe\xfd"
+MIXED_MALFORMED_BYTES = b"v1\n1\tGood\tValid row\nmalformed-without-tabs\n"
+SUPPORTED_FAULTS = ("frozen-tick", "corrupt-overwrite")
+
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+LAUNCH_PID_RE = re.compile(r"^([^:\s]+):\s*(\d+)\s*$")
+
+
+class SmokeError(RuntimeError):
+    """Expected smoke test assertion, timeout, or orchestration failure."""
+
+
+@dataclass
+class PhaseRecord:
+    name: str
+    status: str
+    started_at: str
+    duration_sec: float
+    details: Dict[str, Any]
+    artifact_dir: str
+    error: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        data: Dict[str, Any] = {
+            "name": self.name,
+            "status": self.status,
+            "started_at": self.started_at,
+            "duration_sec": round(self.duration_sec, 3),
+            "artifact_dir": self.artifact_dir,
+            "details": self.details,
+        }
+        if self.error:
+            data["error"] = self.error
+        return data
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_positive_timeout(raw: str, flag: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {flag} value {raw!r}: expected positive number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"invalid {flag} value {raw!r}: expected positive finite number of seconds")
+    return value
+
+
+def validate_bundle_id(bundle_id: str) -> str:
+    cleaned = bundle_id.strip()
+    if not BUNDLE_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid --bundle-id {bundle_id!r} (expected reverse-DNS identifier such as {DEFAULT_BUNDLE_ID})"
+        )
+    return cleaned
+
+
+def validate_container_child(container: Path, relative_parts: Tuple[str, ...]) -> Path:
+    resolved_container = container.resolve()
+    if not str(resolved_container) or resolved_container == Path("/"):
+        raise SmokeError(f"refusing unsafe app data container path: {container}")
+    for part in relative_parts:
+        if not part or part in (".", "..") or "/" in part:
+            raise SmokeError(f"refusing unsafe relative path component: {part!r}")
+    candidate = resolved_container.joinpath(*relative_parts)
+    try:
+        candidate.relative_to(resolved_container)
+    except ValueError as exc:
+        raise SmokeError(f"path {candidate} escaped data container {resolved_container}") from exc
+    return candidate
+
+
+def assert_single_live_timer(snap: Dict[str, Any], *, expected_phase: str = "active") -> None:
+    phase = snap.get("phase")
+    if phase != expected_phase:
+        raise SmokeError(f"expected phase={expected_phase!r}, got {phase!r}")
+    if not snap.get("timerRunning"):
+        raise SmokeError("expected timerRunning=true while active")
+    gen = snap.get("timerGeneration")
+    if not isinstance(gen, int) or gen <= 0:
+        raise SmokeError(f"expected positive timerGeneration, got {gen!r}")
+    expected_name = f"heartbeat-{gen}"
+    active_name = snap.get("activeTimerName")
+    if active_name != expected_name:
+        raise SmokeError(f"expected activeTimerName={expected_name!r}, got {active_name!r}")
+
+    events = snap.get("timerEvents")
+    if not isinstance(events, dict):
+        raise SmokeError("snapshot missing timerEvents object")
+    active_timers = events.get("activeTimers")
+    started = events.get("startedNames")
+    stopped = events.get("stoppedNames")
+    start_count = events.get("startCount")
+    stop_count = events.get("stopCount")
+    max_concurrent = events.get("maxConcurrentTimers")
+
+    if active_timers != [expected_name]:
+        raise SmokeError(f"expected sole active timer [{expected_name!r}], got {active_timers!r}")
+    if max_concurrent != 1:
+        raise SmokeError(f"duplicate timer ownership detected: maxConcurrentTimers={max_concurrent!r}")
+    if not isinstance(started, list) or not isinstance(stopped, list):
+        raise SmokeError(f"invalid timerEvents name lists: started={started!r} stopped={stopped!r}")
+    if len(set(started)) != len(started):
+        raise SmokeError(f"duplicate timer name started: {started!r}")
+    if start_count != len(started) or stop_count != len(stopped):
+        raise SmokeError(
+            f"timer event count mismatch: startCount={start_count} len(started)={len(started)} "
+            f"stopCount={stop_count} len(stopped)={len(stopped)}"
+        )
+    if start_count != stop_count + 1:
+        raise SmokeError(
+            f"expected startCount == stopCount + 1 while active, got start={start_count} stop={stop_count}"
+        )
+    if set(stopped) != set(started) - {expected_name}:
+        raise SmokeError(
+            f"unstopped prior timer detected: started={started!r} stopped={stopped!r} active={expected_name!r}"
+        )
+
+
+def assert_background_timers_stopped(snap: Dict[str, Any]) -> None:
+    if snap.get("phase") != "background":
+        raise SmokeError(f"expected phase='background', got {snap.get('phase')!r}")
+    if snap.get("timerRunning"):
+        raise SmokeError("expected timerRunning=false while backgrounded")
+    if snap.get("activeTimerName"):
+        raise SmokeError(f"expected empty activeTimerName in background, got {snap.get('activeTimerName')!r}")
+    events = snap.get("timerEvents")
+    if not isinstance(events, dict):
+        raise SmokeError("snapshot missing timerEvents object")
+    if events.get("activeTimers") != []:
+        raise SmokeError(f"timer still active in background: {events.get('activeTimers')!r}")
+    if events.get("maxConcurrentTimers", 0) > 1:
+        raise SmokeError(f"duplicate timer ownership detected: maxConcurrentTimers={events.get('maxConcurrentTimers')!r}")
+    started = events.get("startedNames", [])
+    stopped = events.get("stoppedNames", [])
+    if events.get("startCount") != events.get("stopCount"):
+        raise SmokeError(
+            f"expected all started timers stopped in background, got start={events.get('startCount')} stop={events.get('stopCount')}"
+        )
+    if set(started) != set(stopped):
+        raise SmokeError(f"unstopped timer in background: started={started!r} stopped={stopped!r}")
+
+
+def assert_resumed_timer_progressed(
+    before_bg: Dict[str, Any],
+    after_resume: Dict[str, Any],
+    after_resume_tick: Dict[str, Any],
+) -> None:
+    assert_single_live_timer(after_resume)
+    assert_single_live_timer(after_resume_tick)
+    if after_resume["timerGeneration"] <= before_bg["timerGeneration"]:
+        raise SmokeError(
+            f"expected timerGeneration to advance on resume: before={before_bg['timerGeneration']} "
+            f"after={after_resume['timerGeneration']}"
+        )
+    if after_resume["timerEvents"]["startCount"] <= before_bg["timerEvents"]["startCount"]:
+        raise SmokeError(
+            f"expected timer startCount to increment on resume: before={before_bg['timerEvents']['startCount']} "
+            f"after={after_resume['timerEvents']['startCount']}"
+        )
+    if after_resume["timerEvents"]["stopCount"] < before_bg["timerEvents"]["stopCount"] + 1:
+        raise SmokeError(
+            f"expected prior timer stop before resume: before={before_bg['timerEvents']['stopCount']} "
+            f"after={after_resume['timerEvents']['stopCount']}"
+        )
+    if after_resume_tick["tickCount"] <= after_resume["tickCount"]:
+        raise SmokeError(
+            f"heartbeat did not advance after resume: obs1={after_resume['tickCount']} "
+            f"obs2={after_resume_tick['tickCount']}"
+        )
+    if after_resume_tick["tickCount"] <= before_bg["tickCount"]:
+        raise SmokeError(
+            f"heartbeat did not exceed pre-background count after resume: "
+            f"before_bg={before_bg['tickCount']} after_resume={after_resume_tick['tickCount']}"
+        )
+
+
+def find_note(snap: Dict[str, Any], title: str, body: str) -> Optional[Dict[str, Any]]:
+    notes = snap.get("notes")
+    if not isinstance(notes, list):
+        return None
+    for note in notes:
+        if isinstance(note, dict) and note.get("title") == title and note.get("body") == body:
+            return note
+    return None
+
+
+def assert_protected_error_load(snap: Dict[str, Any], *, label: str) -> None:
+    if snap.get("loadState") != "error":
+        raise SmokeError(f"{label}: expected loadState='error', got {snap.get('loadState')!r}")
+    if not snap.get("isProtected"):
+        raise SmokeError(f"{label}: expected isProtected=true")
+    if snap.get("canEdit"):
+        raise SmokeError(f"{label}: expected canEdit=false")
+    if not str(snap.get("loadError") or "").strip():
+        raise SmokeError(f"{label}: expected non-empty loadError")
+    if snap.get("dirty"):
+        raise SmokeError(f"{label}: expected dirty=false in protected error state")
+    if snap.get("noteCount") != 0 or snap.get("notes"):
+        raise SmokeError(f"{label}: expected 0 notes in protected error state, got {snap.get('notes')!r}")
+
+
+def assert_exact_bytes(path: Path, expected: bytes, *, label: str) -> Dict[str, Any]:
+    if not path.is_file():
+        raise SmokeError(f"{label}: expected file missing on disk: {path}")
+    actual = path.read_bytes()
+    exp_hash = sha256_hex(expected)
+    act_hash = sha256_hex(actual)
+    if actual != expected:
+        raise SmokeError(
+            f"{label}: byte mismatch in {path}: "
+            f"expected len={len(expected)} sha256={exp_hash} hex={expected[:64].hex()} "
+            f"actual len={len(actual)} sha256={act_hash} hex={actual[:64].hex()}"
+        )
+    return {"length": len(actual), "sha256": act_hash}
+
+
+def run_bounded(
+    cmd: List[str],
+    *,
+    timeout: float,
+    capture_output: bool = True,
+    env: Optional[Dict[str, str]] = None,
+    label: str = "",
+) -> subprocess.CompletedProcess[str]:
+    desc = label or " ".join(cmd)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.PIPE if capture_output else None,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise SmokeError(f"timed out after {timeout:g}s waiting for {desc}") from exc
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout or "", stderr=stderr or "")
+
+
+def format_cmd_failure(cmd: List[str], proc: subprocess.CompletedProcess[str]) -> str:
+    detail = (proc.stderr or proc.stdout).strip()
+    suffix = f": {detail}" if detail else ""
+    return f"`{' '.join(cmd)}` failed with exit code {proc.returncode}{suffix}"
+
+
+def is_not_running_terminate_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{proc.stdout}\n{proc.stderr}".lower()
+    markers = (
+        "found nothing to terminate",
+        "no such process",
+        "application is not running",
+        "not running",
+    )
+    return proc.returncode == 3 or any(marker in combined for marker in markers)
+
+
+class SmokeLogger:
+    def __init__(self, log_path: Path) -> None:
+        self.log_path = log_path
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = self.log_path.open("a", encoding="utf-8")
+
+    def log(self, message: str) -> None:
+        line = f"[{utc_now_iso()}] {message}"
+        print(line, file=sys.stderr, flush=True)
+        self._handle.write(line + "\n")
+        self._handle.flush()
+
+    def close(self) -> None:
+        self._handle.close()
+
+
+class SimulatorSmokeRunner:
+    def __init__(
+        self,
+        *,
+        root: Path,
+        udid: Optional[str],
+        min_ios: str,
+        device_family: Optional[str],
+        bundle_id: str,
+        derived_data: Path,
+        skip_build: bool,
+        artifacts_dir: Path,
+        tick_timeout: float,
+        phase_timeout: float,
+        boot_timeout: float,
+        cmd_timeout: float,
+        build_timeout: float,
+        simctl_timeout: float,
+        poll_interval: float,
+        fault: Optional[str],
+    ) -> None:
+        self.root = root
+        self.requested_udid = udid
+        self.min_ios = min_ios
+        self.device_family = device_family
+        self.bundle_id = bundle_id
+        self.derived_data = derived_data
+        self.skip_build = skip_build
+        self.artifacts_dir = artifacts_dir
+        self.tick_timeout = tick_timeout
+        self.phase_timeout = phase_timeout
+        self.boot_timeout = boot_timeout
+        self.cmd_timeout = cmd_timeout
+        self.build_timeout = build_timeout
+        self.simctl_timeout = simctl_timeout
+        self.poll_interval = poll_interval
+        self.fault = fault
+
+        self.run_id = uuid.uuid4().hex[:12]
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        (self.artifacts_dir / "phases").mkdir(parents=True, exist_ok=True)
+        self.logger = SmokeLogger(self.artifacts_dir / "run.log")
+
+        self.device: Dict[str, Any] = {}
+        self.udid: str = ""
+        self.data_container: Optional[Path] = None
+        self.notes_path: Optional[Path] = None
+        self.smoke_dir: Optional[Path] = None
+        self.last_snapshot: Optional[Dict[str, Any]] = None
+        self.current_nonce: str = ""
+        self.phases: List[PhaseRecord] = []
+
+    def close(self) -> None:
+        self.logger.close()
+
+    def select_and_boot(self) -> None:
+        selector_script = self.root / "scripta" / "select-ios-simulator"
+        if not selector_script.is_file():
+            raise SmokeError(f"simulator selector script not found: {selector_script}")
+
+        cmd = [
+            sys.executable,
+            str(selector_script),
+            "--min-ios",
+            self.min_ios,
+            "--simctl-timeout",
+            f"{self.simctl_timeout:g}",
+            "--format",
+            "json",
+        ]
+        if self.requested_udid is not None:
+            cmd.extend(["--udid", self.requested_udid])
+        if self.device_family is not None:
+            cmd.extend(["--device-family", self.device_family])
+
+        proc = run_bounded(cmd, timeout=self.simctl_timeout + 10.0, label="select-ios-simulator")
+        if proc.returncode != 0:
+            raise SmokeError((proc.stderr or proc.stdout).strip() or "simulator selection failed")
+        self.device = json.loads(proc.stdout)
+        self.udid = str(self.device["udid"])
+        state_before = str(self.device.get("state") or "")
+        self.logger.log(
+            f"Selected simulator {self.device.get('name', '')} ({self.udid}, "
+            f"iOS {self.device.get('ios_version', '?')}, state={state_before or 'unknown'})"
+        )
+
+        if state_before != "Booted":
+            boot_cmd = ["xcrun", "simctl", "boot", self.udid]
+            proc = run_bounded(boot_cmd, timeout=min(self.boot_timeout, self.cmd_timeout), label="simctl boot")
+            if proc.returncode != 0 and "current state: Booted" not in f"{proc.stdout}\n{proc.stderr}":
+                raise SmokeError(format_cmd_failure(boot_cmd, proc))
+
+        status_cmd = ["xcrun", "simctl", "bootstatus", self.udid, "-b"]
+        proc = run_bounded(status_cmd, timeout=self.boot_timeout, label="simctl bootstatus")
+        if proc.returncode != 0:
+            raise SmokeError(format_cmd_failure(status_cmd, proc))
+        self.logger.log(f"Simulator {self.udid} is boot-ready")
+
+    def build_and_install(self) -> None:
+        app_path = self.derived_data / "Build" / "Products" / "Debug-iphonesimulator" / "HelloIOS.app"
+        if not self.skip_build:
+            build_script = self.root / "scripta" / "build-hello-ios"
+            if not build_script.is_file():
+                raise SmokeError(f"build script not found: {build_script}")
+            destination = f"platform=iOS Simulator,id={self.udid}"
+            cmd = [
+                str(build_script),
+                "--target",
+                "simulator",
+                "--configuration",
+                "Debug",
+                "--destination",
+                destination,
+                "--bundle-id",
+                self.bundle_id,
+                "--derived-data",
+                str(self.derived_data),
+            ]
+            self.logger.log(f"Building hello-ios Debug simulator app (bundle={self.bundle_id})")
+            proc = run_bounded(cmd, timeout=self.build_timeout, label="build-hello-ios")
+            if proc.returncode != 0:
+                tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-40:])
+                raise SmokeError(f"build-hello-ios failed (exit {proc.returncode}):\n{tail}")
+
+        if not app_path.is_dir():
+            raise SmokeError(f"simulator app bundle not found: {app_path}")
+        info_plist = app_path / "Info.plist"
+        with info_plist.open("rb") as handle:
+            info = plistlib.load(handle)
+        actual_bundle_id = str(info.get("CFBundleIdentifier") or "").strip()
+        if actual_bundle_id != self.bundle_id:
+            raise SmokeError(
+                f"built app CFBundleIdentifier {actual_bundle_id!r} != expected {self.bundle_id!r}"
+            )
+
+        self.terminate_app(ignore_not_running=True)
+        install_cmd = ["xcrun", "simctl", "install", self.udid, str(app_path)]
+        self.logger.log(f"Installing {app_path} on {self.udid}")
+        proc = run_bounded(install_cmd, timeout=self.cmd_timeout, label="simctl install")
+        if proc.returncode != 0:
+            raise SmokeError(format_cmd_failure(install_cmd, proc))
+
+        container = self.get_data_container()
+        self.data_container = container
+        self.notes_path = validate_container_child(
+            container, ("Library", "Application Support", APP_STORAGE_DIR, NOTES_FILENAME)
+        )
+        self.smoke_dir = validate_container_child(container, ("tmp", SMOKE_SUBDIR))
+        self.reset_isolated_container()
+        self.logger.log(f"Isolated data container ready: {container}")
+
+    def get_data_container(self) -> Path:
+        cmd = ["xcrun", "simctl", "get_app_container", self.udid, self.bundle_id, "data"]
+        proc = run_bounded(cmd, timeout=self.cmd_timeout, label="simctl get_app_container")
+        if proc.returncode != 0:
+            raise SmokeError(format_cmd_failure(cmd, proc))
+        raw = proc.stdout.strip()
+        if not raw:
+            raise SmokeError("simctl get_app_container returned empty path")
+        return Path(raw)
+
+    def reset_isolated_container(self) -> None:
+        assert self.notes_path is not None and self.smoke_dir is not None
+        if self.notes_path.exists():
+            self.notes_path.unlink()
+        if self.smoke_dir.exists():
+            shutil.rmtree(self.smoke_dir, ignore_errors=False)
+        self.smoke_dir.mkdir(parents=True, exist_ok=True)
+        self.last_snapshot = None
+
+    def terminate_app(self, *, ignore_not_running: bool = False) -> None:
+        cmd = ["xcrun", "simctl", "terminate", self.udid, self.bundle_id]
+        proc = run_bounded(cmd, timeout=self.cmd_timeout, label="simctl terminate")
+        if proc.returncode != 0 and not (ignore_not_running and is_not_running_terminate_error(proc)):
+            raise SmokeError(format_cmd_failure(cmd, proc))
+
+    def launch_app(self, launch_nonce: str, *, allow_existing_env: bool = False) -> int:
+        env = os.environ.copy()
+        env["SIMCTL_CHILD_HELLO_IOS_SMOKE_SUBDIR"] = SMOKE_SUBDIR
+        env["SIMCTL_CHILD_HELLO_IOS_SMOKE_RUN_ID"] = launch_nonce
+        if self.fault:
+            env["SIMCTL_CHILD_HELLO_IOS_SMOKE_FAULT"] = self.fault
+        if not allow_existing_env:
+            self.current_nonce = launch_nonce
+
+        cmd = ["xcrun", "simctl", "launch", self.udid, self.bundle_id]
+        proc = run_bounded(cmd, timeout=self.cmd_timeout, env=env, label="simctl launch")
+        if proc.returncode != 0:
+            raise SmokeError(format_cmd_failure(cmd, proc))
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise SmokeError(f"simctl launch produced no PID output for {self.bundle_id}")
+        match = LAUNCH_PID_RE.match(lines[-1])
+        if not match or match.group(1) != self.bundle_id:
+            raise SmokeError(f"unexpected simctl launch output: {lines[-1]!r}")
+        return int(match.group(2))
+
+    def background_app(self) -> None:
+        cmd = ["xcrun", "simctl", "launch", self.udid, BACKGROUND_BUNDLE_ID]
+        proc = run_bounded(cmd, timeout=self.cmd_timeout, label=f"simctl launch {BACKGROUND_BUNDLE_ID}")
+        if proc.returncode != 0:
+            raise SmokeError(format_cmd_failure(cmd, proc))
+
+    def read_snapshot(self) -> Optional[Dict[str, Any]]:
+        assert self.smoke_dir is not None
+        state_path = self.smoke_dir / "state.json"
+        if not state_path.is_file():
+            return None
+        try:
+            raw = state_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+        except (OSError, json.JSONDecodeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def wait_for_snapshot(
+        self,
+        *,
+        description: str,
+        predicate: Callable[[Dict[str, Any]], bool],
+        timeout: float,
+        expected_pid: Optional[int] = None,
+        expected_nonce: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        last_seen: Optional[Dict[str, Any]] = None
+        while time.monotonic() < deadline:
+            snap = self.read_snapshot()
+            if snap is not None:
+                pid_ok = expected_pid is None or snap.get("pid") == expected_pid
+                nonce_ok = expected_nonce is None or snap.get("launchNonce") == expected_nonce
+                if pid_ok and nonce_ok:
+                    last_seen = snap
+                    self.last_snapshot = snap
+                    if predicate(snap):
+                        return snap
+            time.sleep(self.poll_interval)
+
+        summary = json.dumps(last_seen, sort_keys=True) if last_seen is not None else "<no matching snapshot>"
+        raise SmokeError(f"timed out after {timeout:g}s waiting for {description}; last snapshot: {summary}")
+
+    def send_command(
+        self,
+        *,
+        launch_nonce: str,
+        expected_pid: int,
+        action: str,
+        note_id: Optional[int] = None,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        assert self.smoke_dir is not None
+        cmd_id = uuid.uuid4().hex
+        payload: Dict[str, Any] = {
+            "id": cmd_id,
+            "launchNonce": launch_nonce,
+            "action": action,
+        }
+        if note_id is not None:
+            payload["noteId"] = note_id
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+
+        cmd_path = self.smoke_dir / "cmd.json"
+        tmp_path = self.smoke_dir / f".cmd.{cmd_id}.tmp"
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp_path, cmd_path)
+
+        snap = self.wait_for_snapshot(
+            description=f"command {action} ({cmd_id[:8]}) acknowledgement",
+            predicate=lambda s: s.get("lastCommandId") == cmd_id,
+            timeout=self.phase_timeout,
+            expected_pid=expected_pid,
+            expected_nonce=launch_nonce,
+        )
+        cmd_err = str(snap.get("lastCommandError") or "")
+        if cmd_err:
+            raise SmokeError(f"smoke command {action} failed inside app: {cmd_err}")
+        return snap
+
+    def inject_notes_bytes(self, data: bytes) -> str:
+        assert self.notes_path is not None
+        self.notes_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.notes_path.parent / f".{self.notes_path.name}.{os.getpid()}.tmp"
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, self.notes_path)
+        digest = sha256_hex(data)
+        actual = self.notes_path.read_bytes()
+        if actual != data:
+            raise SmokeError(f"failed to inject expected bytes at {self.notes_path}")
+        return digest
+
+    def capture_artifacts(self, label: str, *, include_logs: bool = False) -> Path:
+        target_dir = self.artifacts_dir / "phases" / label
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        if self.last_snapshot is not None:
+            (target_dir / "state.json").write_text(
+                json.dumps(self.last_snapshot, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        if self.smoke_dir is not None and self.current_nonce:
+            events_src = self.smoke_dir / f"events-{self.current_nonce}.jsonl"
+            if events_src.is_file():
+                shutil.copyfile(events_src, target_dir / "events.jsonl")
+
+        if self.notes_path is not None and self.notes_path.is_file():
+            shutil.copyfile(self.notes_path, target_dir / "notes.v1.bin")
+
+        if self.udid:
+            # Diagnostic screenshot only — never inspected for pass/fail assertions.
+            screenshot_path = target_dir / "screenshot.png"
+            try:
+                proc = run_bounded(
+                    ["xcrun", "simctl", "io", self.udid, "screenshot", str(screenshot_path)],
+                    timeout=min(self.cmd_timeout, 20.0),
+                    label="simctl screenshot",
+                )
+                if proc.returncode != 0:
+                    (target_dir / "screenshot-error.txt").write_text(
+                        format_cmd_failure(["xcrun", "simctl", "io", self.udid, "screenshot"], proc) + "\n",
+                        encoding="utf-8",
+                    )
+            except SmokeError as exc:
+                (target_dir / "screenshot-error.txt").write_text(str(exc) + "\n", encoding="utf-8")
+
+        if include_logs and self.udid:
+            log_path = target_dir / "logs.txt"
+            try:
+                proc = run_bounded(
+                    [
+                        "xcrun",
+                        "simctl",
+                        "spawn",
+                        self.udid,
+                        "log",
+                        "show",
+                        "--last",
+                        "2m",
+                        "--style",
+                        "compact",
+                        "--predicate",
+                        f'process == "HelloIOS" OR subsystem == "{APP_STORAGE_DIR}"',
+                    ],
+                    timeout=min(self.cmd_timeout, 20.0),
+                    label="simctl log show",
+                )
+                content = proc.stdout if proc.stdout else proc.stderr
+                log_path.write_text(content, encoding="utf-8")
+            except SmokeError as exc:
+                log_path.write_text(f"log capture error: {exc}\n", encoding="utf-8")
+
+        return target_dir
+
+    def run_phase(self, name: str, fn: Callable[[], Dict[str, Any]], *, include_logs: bool = False) -> Dict[str, Any]:
+        started_at = utc_now_iso()
+        t0 = time.monotonic()
+        self.logger.log(f"==> Phase {name}")
+        try:
+            details = fn()
+        except Exception as exc:
+            duration = time.monotonic() - t0
+            art_dir = self.capture_artifacts(f"{name}-failure", include_logs=True)
+            self.phases.append(
+                PhaseRecord(
+                    name=name,
+                    status="failed",
+                    started_at=started_at,
+                    duration_sec=duration,
+                    details={},
+                    artifact_dir=str(art_dir),
+                    error=str(exc),
+                )
+            )
+            self.logger.log(f"FAIL Phase {name} ({duration:.2f}s): {exc}")
+            raise
+        duration = time.monotonic() - t0
+        art_dir = self.capture_artifacts(name, include_logs=include_logs)
+        self.phases.append(
+            PhaseRecord(
+                name=name,
+                status="passed",
+                started_at=started_at,
+                duration_sec=duration,
+                details=details,
+                artifact_dir=str(art_dir),
+            )
+        )
+        self.logger.log(f"PASS Phase {name} ({duration:.2f}s)")
+        return details
+
+    def execute(self) -> Dict[str, Any]:
+        assert self.notes_path is not None and self.data_container is not None
+        expected_suffix = f"/Library/Application Support/{APP_STORAGE_DIR}/{NOTES_FILENAME}"
+        container_str = str(self.data_container.resolve())
+        note_title = f"Smoke {self.run_id}"
+        note_body = f"Persisted token {self.run_id}"
+
+        nonce_1 = f"{self.run_id}-p1"
+        state: Dict[str, Any] = {}
+
+        def phase_live_heartbeat() -> Dict[str, Any]:
+            pid = self.launch_app(nonce_1)
+            state["initial_pid"] = pid
+            obs1 = self.wait_for_snapshot(
+                description="initial active session with timer running and tickCount >= 1",
+                predicate=lambda s: (
+                    s.get("isLoaded") is True
+                    and s.get("phase") == "active"
+                    and s.get("timerRunning") is True
+                    and isinstance(s.get("tickCount"), int)
+                    and s["tickCount"] >= 1
+                ),
+                timeout=self.tick_timeout,
+                expected_pid=pid,
+                expected_nonce=nonce_1,
+            )
+            assert_single_live_timer(obs1)
+            obs2 = self.wait_for_snapshot(
+                description=f"heartbeat tickCount to advance past {obs1['tickCount']}",
+                predicate=lambda s: (
+                    s.get("isLoaded") is True
+                    and s.get("phase") == "active"
+                    and isinstance(s.get("tickCount"), int)
+                    and s["tickCount"] > obs1["tickCount"]
+                ),
+                timeout=self.tick_timeout,
+                expected_pid=pid,
+                expected_nonce=nonce_1,
+            )
+            assert_single_live_timer(obs2)
+            if obs2["revision"] != obs1["revision"] or obs2["dirty"] != obs1["dirty"]:
+                raise SmokeError(
+                    f"heartbeat tick mutated store state: "
+                    f"rev {obs1['revision']}->{obs2['revision']} dirty {obs1['dirty']}->{obs2['dirty']}"
+                )
+            storage_path = str(obs2.get("storagePath") or "")
+            if not storage_path.endswith(expected_suffix) or not storage_path.startswith(container_str):
+                raise SmokeError(
+                    f"unexpected storagePath {storage_path!r} (expected inside {container_str} ending with {expected_suffix})"
+                )
+            state["obs2"] = obs2
+            return {
+                "pid": pid,
+                "tick_1": obs1["tickCount"],
+                "tick_2": obs2["tickCount"],
+                "timer_name": obs2["activeTimerName"],
+                "timer_generation": obs2["timerGeneration"],
+                "load_state": obs2["loadState"],
+                "storage_path": storage_path,
+            }
+
+        self.run_phase("01-live-heartbeat", phase_live_heartbeat)
+
+        def phase_background_resume() -> Dict[str, Any]:
+            initial_pid = state["initial_pid"]
+            obs2 = state["obs2"]
+
+            self.background_app()
+            bg_snap = self.wait_for_snapshot(
+                description="background transition with timer stopped",
+                predicate=lambda s: s.get("phase") == "background" and s.get("timerRunning") is False,
+                timeout=self.phase_timeout,
+                expected_pid=initial_pid,
+                expected_nonce=nonce_1,
+            )
+            assert_background_timers_stopped(bg_snap)
+            self.capture_artifacts("02a-backgrounded")
+
+            resume_pid = self.launch_app(nonce_1, allow_existing_env=True)
+            if resume_pid != initial_pid:
+                raise SmokeError(
+                    f"expected same PID across background->resume (initial={initial_pid}, resume={resume_pid})"
+                )
+            resume_obs1 = self.wait_for_snapshot(
+                description="resumed active state with next timer generation",
+                predicate=lambda s: (
+                    s.get("phase") == "active"
+                    and s.get("timerRunning") is True
+                    and isinstance(s.get("timerGeneration"), int)
+                    and s["timerGeneration"] > obs2["timerGeneration"]
+                ),
+                timeout=self.phase_timeout,
+                expected_pid=initial_pid,
+                expected_nonce=nonce_1,
+            )
+            resume_obs2 = self.wait_for_snapshot(
+                description=f"resumed heartbeat tickCount to advance past {resume_obs1['tickCount']}",
+                predicate=lambda s: (
+                    s.get("phase") == "active"
+                    and isinstance(s.get("tickCount"), int)
+                    and s["tickCount"] > resume_obs1["tickCount"]
+                    and s["tickCount"] > obs2["tickCount"]
+                ),
+                timeout=self.tick_timeout,
+                expected_pid=initial_pid,
+                expected_nonce=nonce_1,
+            )
+            assert_resumed_timer_progressed(obs2, resume_obs1, resume_obs2)
+            if resume_obs2["invalidationCount"] <= resume_obs1["invalidationCount"]:
+                raise SmokeError("expected UI invalidationCount to advance with resumed heartbeat")
+            state["resume_obs2"] = resume_obs2
+            return {
+                "pid": resume_pid,
+                "bg_load_state": bg_snap["loadState"],
+                "bg_dirty": bg_snap["dirty"],
+                "before_gen": obs2["timerGeneration"],
+                "after_gen": resume_obs2["timerGeneration"],
+                "after_timer_name": resume_obs2["activeTimerName"],
+                "tick_before_bg": obs2["tickCount"],
+                "tick_after_resume_1": resume_obs1["tickCount"],
+                "tick_after_resume_2": resume_obs2["tickCount"],
+                "timer_events": resume_obs2["timerEvents"],
+            }
+
+        self.run_phase("02-background-resume", phase_background_resume)
+
+        def phase_add_and_save() -> Dict[str, Any]:
+            initial_pid = state["initial_pid"]
+            before = state["resume_obs2"]
+
+            added_snap = self.send_command(
+                launch_nonce=nonce_1,
+                expected_pid=initial_pid,
+                action="add_note",
+                title=note_title,
+                body=note_body,
+            )
+            if not added_snap.get("dirty"):
+                raise SmokeError("expected dirty=true after add_note")
+            if added_snap["revision"] <= before["revision"]:
+                raise SmokeError(
+                    f"expected revision to increment after add_note: {before['revision']} -> {added_snap['revision']}"
+                )
+            added_note = find_note(added_snap, note_title, note_body)
+            if added_note is None:
+                raise SmokeError(f"run-unique note missing after add_note: {added_snap.get('notes')!r}")
+
+            saved_snap = self.send_command(
+                launch_nonce=nonce_1,
+                expected_pid=initial_pid,
+                action="save",
+            )
+            if saved_snap.get("saveError") or saved_snap.get("hostError"):
+                raise SmokeError(
+                    f"save reported error: saveError={saved_snap.get('saveError')!r} "
+                    f"hostError={saved_snap.get('hostError')!r}"
+                )
+            if saved_snap.get("dirty"):
+                raise SmokeError("expected dirty=false after save acknowledgement")
+            if saved_snap.get("loadState") != "loaded":
+                raise SmokeError(f"expected loadState='loaded' after save, got {saved_snap.get('loadState')!r}")
+            if saved_snap.get("lastSavedRevision") != saved_snap.get("revision"):
+                raise SmokeError(
+                    f"expected lastSavedRevision == revision after save, got "
+                    f"{saved_snap.get('lastSavedRevision')} vs {saved_snap.get('revision')}"
+                )
+            saved_note = find_note(saved_snap, note_title, note_body)
+            if saved_note is None:
+                raise SmokeError("run-unique note missing after save")
+
+            assert self.notes_path is not None
+            if not self.notes_path.is_file():
+                raise SmokeError(f"notes file not written on disk after save: {self.notes_path}")
+            disk_bytes = self.notes_path.read_bytes()
+            disk_text = disk_bytes.decode("utf-8")
+            if note_title not in disk_text or note_body not in disk_text:
+                raise SmokeError(f"persisted notes file missing run-unique token {self.run_id!r}")
+
+            state["saved_note_id"] = saved_note["id"]
+            state["saved_bytes"] = disk_bytes
+            state["saved_sha256"] = sha256_hex(disk_bytes)
+            return {
+                "note_id": saved_note["id"],
+                "title": note_title,
+                "revision": saved_snap["revision"],
+                "last_saved_revision": saved_snap["lastSavedRevision"],
+                "notes_sha256": state["saved_sha256"],
+                "notes_length": len(disk_bytes),
+            }
+
+        self.run_phase("03-add-and-save-note", phase_add_and_save)
+
+        def phase_relaunch_persistence() -> Dict[str, Any]:
+            initial_pid = state["initial_pid"]
+            expected_bytes = state["saved_bytes"]
+            saved_note_id = state["saved_note_id"]
+
+            self.terminate_app()
+            container_after = self.get_data_container()
+            if container_after.resolve() != self.data_container.resolve():
+                raise SmokeError(
+                    f"data container changed across terminate/relaunch: "
+                    f"before={self.data_container} after={container_after}"
+                )
+            assert_exact_bytes(self.notes_path, expected_bytes, label="pre-relaunch notes.v1")
+
+            nonce_2 = f"{self.run_id}-p2"
+            relaunch_pid = self.launch_app(nonce_2)
+            if relaunch_pid == initial_pid:
+                raise SmokeError(f"expected new PID after terminate+relaunch, got same PID {relaunch_pid}")
+
+            loaded_snap = self.wait_for_snapshot(
+                description="clean relaunch loaded state",
+                predicate=lambda s: s.get("isLoaded") is True and s.get("phase") == "active",
+                timeout=self.phase_timeout,
+                expected_pid=relaunch_pid,
+                expected_nonce=nonce_2,
+            )
+            if loaded_snap.get("loadState") != "loaded":
+                raise SmokeError(
+                    f"expected loadState='loaded' after relaunch (not reseeding), got {loaded_snap.get('loadState')!r}"
+                )
+            if loaded_snap.get("dirty"):
+                raise SmokeError("expected dirty=false after clean relaunch")
+            if loaded_snap.get("isProtected") or loaded_snap.get("loadError"):
+                raise SmokeError(
+                    f"unexpected load error on relaunch: protected={loaded_snap.get('isProtected')} "
+                    f"error={loaded_snap.get('loadError')!r}"
+                )
+            reloaded_note = find_note(loaded_snap, note_title, note_body)
+            if reloaded_note is None or reloaded_note.get("id") != saved_note_id:
+                raise SmokeError(
+                    f"persisted note id={saved_note_id} title={note_title!r} missing after relaunch: "
+                    f"{loaded_snap.get('notes')!r}"
+                )
+            byte_info = assert_exact_bytes(self.notes_path, expected_bytes, label="post-relaunch notes.v1")
+            return {
+                "initial_pid": initial_pid,
+                "relaunch_pid": relaunch_pid,
+                "load_state": loaded_snap["loadState"],
+                "note_id": reloaded_note["id"],
+                "title": reloaded_note["title"],
+                "notes_sha256": byte_info["sha256"],
+                "container_retained": True,
+            }
+
+        self.run_phase("04-relaunch-persistence", phase_relaunch_persistence)
+
+        def run_corrupt_case(phase_name: str, nonce_prefix: str, payload: bytes) -> Dict[str, Any]:
+            self.terminate_app(ignore_not_running=True)
+            injected_sha = self.inject_notes_bytes(payload)
+
+            nonce_a = f"{self.run_id}-{nonce_prefix}-a"
+            pid_a = self.launch_app(nonce_a)
+            snap_a = self.wait_for_snapshot(
+                description=f"{phase_name} initial protected load",
+                predicate=lambda s: s.get("isLoaded") is True and s.get("phase") == "active",
+                timeout=self.phase_timeout,
+                expected_pid=pid_a,
+                expected_nonce=nonce_a,
+            )
+            assert_protected_error_load(snap_a, label=f"{phase_name} initial load")
+            self.capture_artifacts(f"{phase_name}-a-protected")
+
+            self.background_app()
+            bg_snap = self.wait_for_snapshot(
+                description=f"{phase_name} background transition",
+                predicate=lambda s: s.get("phase") == "background" and s.get("timerRunning") is False,
+                timeout=self.phase_timeout,
+                expected_pid=pid_a,
+                expected_nonce=nonce_a,
+            )
+            assert_protected_error_load(bg_snap, label=f"{phase_name} after background")
+            if bg_snap.get("saveError"):
+                raise SmokeError(f"{phase_name}: unexpected saveError during background: {bg_snap.get('saveError')!r}")
+
+            self.terminate_app()
+            after_bg_info = assert_exact_bytes(self.notes_path, payload, label=f"{phase_name} after background+terminate")
+
+            nonce_b = f"{self.run_id}-{nonce_prefix}-b"
+            pid_b = self.launch_app(nonce_b)
+            if pid_b == pid_a:
+                raise SmokeError(f"{phase_name}: expected new PID on relaunch, got same PID {pid_b}")
+            snap_b = self.wait_for_snapshot(
+                description=f"{phase_name} relaunch protected load",
+                predicate=lambda s: s.get("isLoaded") is True and s.get("phase") == "active",
+                timeout=self.phase_timeout,
+                expected_pid=pid_b,
+                expected_nonce=nonce_b,
+            )
+            assert_protected_error_load(snap_b, label=f"{phase_name} relaunch")
+            self.capture_artifacts(f"{phase_name}-b-relaunch")
+
+            self.terminate_app()
+            after_relaunch_info = assert_exact_bytes(
+                self.notes_path, payload, label=f"{phase_name} after relaunch+terminate"
+            )
+            return {
+                "injected_sha256": injected_sha,
+                "injected_length": len(payload),
+                "after_bg_sha256": after_bg_info["sha256"],
+                "after_relaunch_sha256": after_relaunch_info["sha256"],
+                "load_error_initial": snap_a["loadError"],
+                "load_error_relaunch": snap_b["loadError"],
+                "pid_initial": pid_a,
+                "pid_relaunch": pid_b,
+            }
+
+        self.run_phase(
+            "05-corrupt-utf8-preservation",
+            lambda: run_corrupt_case("05-corrupt-utf8", "utf8", INVALID_UTF8_BYTES),
+            include_logs=True,
+        )
+        self.run_phase(
+            "06-corrupt-mixed-preservation",
+            lambda: run_corrupt_case("06-corrupt-mixed", "mixed", MIXED_MALFORMED_BYTES),
+            include_logs=True,
+        )
+
+        return {
+            "status": "passed",
+            "run_id": self.run_id,
+            "fault": self.fault or "",
+            "udid": self.udid,
+            "device": self.device.get("name", ""),
+            "runtime": self.device.get("runtime", ""),
+            "ios_version": self.device.get("ios_version", ""),
+            "bundle_id": self.bundle_id,
+            "data_container": str(self.data_container),
+            "artifacts_dir": str(self.artifacts_dir),
+            "phases": [phase.to_dict() for phase in self.phases],
+        }
+
+
+def format_text_report(summary: Dict[str, Any]) -> str:
+    lines = [
+        f"Status:         {summary['status']}",
+        f"Run ID:         {summary['run_id']}",
+        f"UDID:           {summary['udid']}",
+        f"Device:         {summary['device']} (iOS {summary['ios_version']})",
+        f"Bundle ID:      {summary['bundle_id']}",
+        f"Data container: {summary['data_container']}",
+        f"Artifacts dir:  {summary['artifacts_dir']}",
+    ]
+    if summary.get("fault"):
+        lines.append(f"Fault:          {summary['fault']}")
+    lines.append("Phases:")
+    for phase in summary.get("phases", []):
+        suffix = f" ({phase['error']})" if phase.get("error") else ""
+        lines.append(f"  - {phase['name']}: {phase['status']} [{phase['duration_sec']:.2f}s]{suffix}")
+    if summary.get("error"):
+        lines.append(f"Error:          {summary['error']}")
+    return "\n".join(lines)
+
+
+def build_parser(root: Path) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="smoke-hello-ios-simulator",
+        description=(
+            "Run unattended hello-ios smoke verification on an iOS 18+ Simulator: "
+            "live heartbeat & background/resume timer ownership, add/save/relaunch "
+            "persistence, and byte-for-byte preservation of corrupt files."
+        ),
+    )
+    parser.add_argument("--udid", help="Validate and target this explicit simulator UDID (never falls back)")
+    parser.add_argument("--min-ios", default="18.0", help="Minimum numeric iOS runtime version (default: 18.0)")
+    parser.add_argument(
+        "--device-family",
+        choices=("iphone", "ipad", "any"),
+        default=None,
+        help="Device family filter for automatic selection (default: iphone)",
+    )
+    parser.add_argument(
+        "--bundle-id",
+        default=DEFAULT_BUNDLE_ID,
+        help=f"Isolated bundle ID for smoke container (default: {DEFAULT_BUNDLE_ID})",
+    )
+    parser.add_argument(
+        "--derived-data",
+        default=str(root / "examples" / "hello-ios" / "DerivedData"),
+        help="DerivedData path (default: examples/hello-ios/DerivedData)",
+    )
+    parser.add_argument(
+        "--skip-build",
+        action="store_true",
+        help="Skip build-hello-ios and install the existing Debug simulator .app bundle",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        help="Directory for per-phase logs, snapshots, event traces, notes bytes, and screenshots",
+    )
+    parser.add_argument(
+        "--tick-timeout",
+        default="15",
+        help="Bounded wait in seconds for heartbeat ticks to advance (default: 15)",
+    )
+    parser.add_argument(
+        "--phase-timeout",
+        default="20",
+        help="Bounded wait in seconds for launch, phase, and command snapshots (default: 20)",
+    )
+    parser.add_argument(
+        "--boot-timeout",
+        default="120",
+        help="Bounded wait in seconds for simulator boot readiness (default: 120)",
+    )
+    parser.add_argument(
+        "--cmd-timeout",
+        default="60",
+        help="Bounded wait in seconds for individual simctl commands (default: 60)",
+    )
+    parser.add_argument(
+        "--build-timeout",
+        default="600",
+        help="Bounded wait in seconds for ./scripta/build-hello-ios (default: 600)",
+    )
+    parser.add_argument(
+        "--simctl-timeout",
+        default="30",
+        help="Bounded wait in seconds for simulator discovery (default: 30)",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        default="0.15",
+        help="Polling cadence in seconds for snapshot JSON (default: 0.15)",
+    )
+    parser.add_argument(
+        "--fault",
+        choices=SUPPORTED_FAULTS,
+        default=None,
+        help="Optional negative-control fault injection (Debug Simulator only)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text)",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    root = Path(__file__).resolve().parent.parent
+    parser = build_parser(root)
+    args = parser.parse_args(argv)
+
+    try:
+        bundle_id = validate_bundle_id(args.bundle_id)
+        tick_timeout = parse_positive_timeout(args.tick_timeout, "--tick-timeout")
+        phase_timeout = parse_positive_timeout(args.phase_timeout, "--phase-timeout")
+        boot_timeout = parse_positive_timeout(args.boot_timeout, "--boot-timeout")
+        cmd_timeout = parse_positive_timeout(args.cmd_timeout, "--cmd-timeout")
+        build_timeout = parse_positive_timeout(args.build_timeout, "--build-timeout")
+        simctl_timeout = parse_positive_timeout(args.simctl_timeout, "--simctl-timeout")
+        poll_interval = parse_positive_timeout(args.poll_interval, "--poll-interval")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.artifacts_dir:
+        artifacts_dir = Path(args.artifacts_dir)
+    else:
+        artifacts_dir = Path(tempfile.mkdtemp(prefix="hello-ios-smoke-"))
+
+    runner = SimulatorSmokeRunner(
+        root=root,
+        udid=args.udid,
+        min_ios=args.min_ios,
+        device_family=args.device_family,
+        bundle_id=bundle_id,
+        derived_data=Path(args.derived_data),
+        skip_build=args.skip_build,
+        artifacts_dir=artifacts_dir,
+        tick_timeout=tick_timeout,
+        phase_timeout=phase_timeout,
+        boot_timeout=boot_timeout,
+        cmd_timeout=cmd_timeout,
+        build_timeout=build_timeout,
+        simctl_timeout=simctl_timeout,
+        poll_interval=poll_interval,
+        fault=args.fault,
+    )
+
+    exit_code = 0
+    summary: Dict[str, Any]
+    try:
+        runner.select_and_boot()
+        runner.build_and_install()
+        summary = runner.execute()
+        runner.terminate_app(ignore_not_running=True)
+    except Exception as exc:
+        exit_code = 1
+        try:
+            runner.capture_artifacts("failure", include_logs=True)
+        except Exception:
+            pass
+        try:
+            if runner.udid:
+                runner.terminate_app(ignore_not_running=True)
+        except Exception:
+            pass
+        summary = {
+            "status": "failed",
+            "run_id": runner.run_id,
+            "fault": runner.fault or "",
+            "udid": runner.udid,
+            "device": runner.device.get("name", ""),
+            "runtime": runner.device.get("runtime", ""),
+            "ios_version": runner.device.get("ios_version", ""),
+            "bundle_id": runner.bundle_id,
+            "data_container": str(runner.data_container) if runner.data_container else "",
+            "artifacts_dir": str(runner.artifacts_dir),
+            "phases": [phase.to_dict() for phase in runner.phases],
+            "error": str(exc),
+        }
+        runner.logger.log(f"Smoke run FAILED (artifacts preserved at {runner.artifacts_dir}): {exc}")
+    finally:
+        runner.close()
+
+    (artifacts_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    if args.format == "json":
+        print(json.dumps(summary, indent=2))
+    else:
+        print(format_text_report(summary))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
