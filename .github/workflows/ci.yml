@@ -19,6 +19,29 @@ jobs:
           mkdir -p "$CI_ARTIFACTS_DIR"
           echo "CI_ARTIFACTS_DIR=$CI_ARTIFACTS_DIR" >> "$GITHUB_ENV"
 
+      - name: Select Xcode 26.x if installed
+        run: |
+          set -euo pipefail
+          echo "Installed Xcode bundles:"
+          ls -d /Applications/Xcode*.app
+          SELECTED="$(python3 - <<'PY'
+          import glob, re
+
+          def key(path):
+              return [int(x) for x in re.findall(r"\d+", path)]
+
+          candidates = sorted(glob.glob("/Applications/Xcode_26*.app"), key=key)
+          if candidates:
+              print(candidates[-1])
+          PY
+          )"
+          if [[ -n "$SELECTED" ]]; then
+            echo "Selecting $SELECTED"
+            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          else
+            echo "No Xcode 26.x bundle found; keeping default developer directory"
+          fi
+
       - name: Show runner, Xcode, Swift, and Simulator runtime versions
         run: |
           uname -m
