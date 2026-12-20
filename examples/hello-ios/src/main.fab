@@ -2,13 +2,468 @@
 locale = "en"
 
 +++ faber
-# Public English package entry for hello-ios.
-# Host bindings and the SwiftUI shell are added in follow-up PRs.
+# Public English package entry and Apple effect boundary for hello-ios.
 
+import from "./apple"
 import from "./lifecycle"
 import from "./models"
 import from "./store"
 
+@ public
+const string APP_STORAGE_DIR = "org.faberlang.hello-ios"
+
+@ public
+const string NOTES_FILENAME = "notes.v1"
+
+@ public
+const string TICK_ROUTE = "@faberlang/hello-ios:tick"
+
+@ public
+const string LIFECYCLE_KEY = "hello_ios.lifecycle"
+
+@ public
+const int DEFAULT_HEARTBEAT_MS = 1000
+
+@ public
+class StoragePath {
+    let bool ok
+    let string path
+    let string error_message
+}
+
+@ public
+class AppSession {
+    let models.AppState app
+    let string storage_path
+    let string host_error
+    let int timer_interval_ms
+}
+
+@ public
+class AppSnapshot {
+    let string load_state
+    let list<models.Note> notes
+    let int note_count
+    let bool dirty
+    let int revision
+    let int last_saved_revision
+    let string load_error
+    let string save_error
+    let string host_error
+    let bool is_protected
+    let bool can_edit
+    let string phase
+    let bool timer_running
+    let int timer_generation
+    let string active_timer_name
+    let int tick_count
+    let string storage_path
+}
+
+@ public
+class LifecycleDecode {
+    let bool ok
+    let models.LifecycleState value
+}
+
+class IntDecode {
+    let bool ok
+    let int value
+}
+
+class PersistResult {
+    let models.StoreState store
+    let string storage_path
+    let string error_message
+    let bool attempted
+}
+
+class TimerEffectResult {
+    let models.LifecycleState lifecycle
+    let string error_message
+}
+
+fn format_host_error(string operation, string detail) → string {
+    if detail.length() ≻ 0 {
+        return "§ failed: §"(operation, detail)
+    }
+    return "§ failed"(operation)
+}
+
+fn join_error(string existing, string next) → string {
+    if next.length() ≡ 0 {
+        return existing
+    }
+    if existing.length() ≡ 0 {
+        return next
+    }
+    return "§; §"(existing, next)
+}
+
+fn slice_after(string raw, int start) → string {
+    let int len ← raw.length()
+    if len ≼ start {
+        return ""
+    }
+    return raw.slice(start, len) ⊥ ""
+}
+
+fn digit_value(string ch) → int {
+    if ch ≡ "0" {
+        return 0
+    }
+    if ch ≡ "1" {
+        return 1
+    }
+    if ch ≡ "2" {
+        return 2
+    }
+    if ch ≡ "3" {
+        return 3
+    }
+    if ch ≡ "4" {
+        return 4
+    }
+    if ch ≡ "5" {
+        return 5
+    }
+    if ch ≡ "6" {
+        return 6
+    }
+    if ch ≡ "7" {
+        return 7
+    }
+    if ch ≡ "8" {
+        return 8
+    }
+    if ch ≡ "9" {
+        return 9
+    }
+    return -1
+}
+
+fn parse_non_neg_int(string raw) → IntDecode {
+    if raw.length() ≡ 0 {
+        return IntDecode { ok ← false, value ← 0 }
+    }
+    mut int acc ← 0
+    for from raw let scalar {
+        let int d ← digit_value("§"(scalar))
+        if d ≺ 0 or acc ≻ 922337203685477580 {
+            return IntDecode { ok ← false, value ← 0 }
+        }
+        acc ← acc * 10 + d
+    }
+    return IntDecode { ok ← true, value ← acc }
+}
+
+fn encode_lifecycle(models.LifecycleState lc) → string {
+    let string running ← when lc.timer_running then "1" else "0"
+    return "§\t§\t§\t§\t§"(lc.phase, running, lc.timer_generation, lc.active_timer_name, lc.tick_count)
+}
+
+fn is_valid_persisted_phase(string phase) → bool {
+    return phase ≡ models.PHASE_UNSET or phase ≡ models.PHASE_ACTIVE or phase ≡ models.PHASE_INACTIVE or phase ≡ models.PHASE_BACKGROUND
+}
+
+fn invalid_lifecycle() → LifecycleDecode {
+    return LifecycleDecode { ok ← false, value ← lifecycle.new_lifecycle() }
+}
+
+@ public
+fn decode_lifecycle(string raw) → LifecycleDecode {
+    if raw.length() ≡ 0 {
+        return invalid_lifecycle()
+    }
+    let list<string> parts ← raw.split("\t")
+    if parts.length() ≢ 5 {
+        return invalid_lifecycle()
+    }
+    let string phase ← parts[0]
+    if ¬ is_valid_persisted_phase(phase) {
+        return invalid_lifecycle()
+    }
+    let string running_raw ← parts[1]
+    if running_raw ≢ "0" and running_raw ≢ "1" {
+        return invalid_lifecycle()
+    }
+    let IntDecode gen ← parse_non_neg_int(parts[2])
+    let IntDecode ticks ← parse_non_neg_int(parts[4])
+    if ¬ gen.ok or ¬ ticks.ok {
+        return invalid_lifecycle()
+    }
+    let bool running ← running_raw ≡ "1"
+    return LifecycleDecode { ok ← true, value ← models.LifecycleState { phase ← phase, timer_running ← running, timer_generation ← gen.value, active_timer_name ← parts[3], tick_count ← ticks.value } }
+}
+
+fn write_live_lifecycle(models.LifecycleState lc) → apple.CallVoid {
+    return apple.defaults_set_string(LIFECYCLE_KEY, encode_lifecycle(lc))
+}
+
+fn read_tick_lifecycle() → LifecycleDecode {
+    let apple.CallString res ← apple.defaults_get_string(LIFECYCLE_KEY)
+    if ¬ res.ok {
+        return invalid_lifecycle()
+    }
+    return decode_lifecycle(res.value)
+}
+
+fn sync_lifecycle(models.LifecycleState fallback) → models.LifecycleState {
+    let LifecycleDecode live ← read_tick_lifecycle()
+    if live.ok {
+        return live.value
+    }
+    return fallback
+}
+
+fn sync_session(AppSession session) → AppSession {
+    let models.LifecycleState lc ← sync_lifecycle(session.app.lifecycle)
+    let models.AppState app_state ← models.AppState { store ← session.app.store, lifecycle ← lc }
+    return AppSession { app ← app_state, storage_path ← session.storage_path, host_error ← session.host_error, timer_interval_ms ← session.timer_interval_ms }
+}
+
+@ public
+fn build_storage_path(string raw_base) → StoragePath {
+    let string trimmed ← raw_base.trim()
+    if trimmed.length() ≡ 0 {
+        return StoragePath { ok ← false, path ← "", error_message ← "empty app support directory" }
+    }
+    if trimmed.ends_with("/") {
+        return StoragePath { ok ← true, path ← "§§/§"(trimmed, APP_STORAGE_DIR, NOTES_FILENAME), error_message ← "" }
+    }
+    return StoragePath { ok ← true, path ← "§/§/§"(trimmed, APP_STORAGE_DIR, NOTES_FILENAME), error_message ← "" }
+}
+
+@ public
+fn resolve_storage_path() → StoragePath {
+    let apple.CallString base ← apple.app_support_dir()
+    if ¬ base.ok {
+        return StoragePath { ok ← false, path ← "", error_message ← format_host_error("app_support_dir", base.error_message) }
+    }
+    return build_storage_path(base.value)
+}
+
+@ public
+fn parse_checked_read(string payload) → models.StoreState {
+    if payload ≡ models.STATUS_MISSING {
+        return store.apply_load(models.STATUS_MISSING, "")
+    }
+    if payload.starts_with("ok\n") {
+        return store.apply_load(models.STATUS_OK, slice_after(payload, 3))
+    }
+    if payload.starts_with("error\n") {
+        return store.apply_load(models.STATUS_ERROR, slice_after(payload, 6))
+    }
+    return store.apply_load(models.STATUS_ERROR, "unexpected read payload")
+}
+
+fn load_store_from_path(StoragePath path_res) → models.StoreState {
+    if ¬ path_res.ok {
+        return store.apply_load(models.STATUS_ERROR, path_res.error_message)
+    }
+    let string payload ← apple.read_text_checked(path_res.path)
+    return parse_checked_read(payload)
+}
+
+fn notify_error(string existing, string topic) → string {
+    let apple.CallVoid notified ← apple.notify_ui(topic)
+    if ¬ notified.ok {
+        return join_error(existing, format_host_error("notify_ui", notified.error_message))
+    }
+    return existing
+}
+
+fn cleared_timer_lifecycle(models.LifecycleState lc) → models.LifecycleState {
+    return models.LifecycleState { phase ← lc.phase, timer_running ← false, timer_generation ← lc.timer_generation, active_timer_name ← "", tick_count ← lc.tick_count }
+}
+
+fn persist_lifecycle_error(string existing, models.LifecycleState lc) → string {
+    let apple.CallVoid saved ← write_live_lifecycle(lc)
+    if ¬ saved.ok {
+        return join_error(existing, format_host_error("defaults_set_string", saved.error_message))
+    }
+    return existing
+}
+
+fn execute_timer_actions(models.LifecycleState next_lc, models.LifecycleActions actions, int interval_ms) → TimerEffectResult {
+    mut models.LifecycleState current_lc ← next_lc
+    mut string err ← persist_lifecycle_error("", current_lc)
+    if actions.stop_timer {
+        let apple.CallVoid stopped ← apple.stop_timer(actions.stop_timer_name)
+        if ¬ stopped.ok {
+            err ← join_error(err, format_host_error("stop_timer", stopped.error_message))
+        }
+    }
+    if actions.start_timer {
+        let apple.CallVoid started ← apple.start_timer(actions.start_timer_name, interval_ms, true, TICK_ROUTE)
+        if ¬ started.ok {
+            err ← join_error(err, format_host_error("start_timer", started.error_message))
+            current_lc ← cleared_timer_lifecycle(current_lc)
+            err ← persist_lifecycle_error(err, current_lc)
+        }
+    }
+    return TimerEffectResult { lifecycle ← current_lc, error_message ← err }
+}
+
+fn ack_write_failure(models.StoreState state, int revision, string error_message, string path) → PersistResult {
+    let models.WriteAck ack ← models.WriteAck { revision ← revision, ok ← false, error_message ← error_message }
+    let models.StoreState acked ← store.apply_write_ack(state, ack)
+    return PersistResult { store ← acked, storage_path ← path, error_message ← error_message, attempted ← true }
+}
+
+fn persist_intent(models.StoreState state, models.SaveIntent intent, string fallback_path) → PersistResult {
+    if ¬ intent.requested or ¬ models.can_edit(state) {
+        return PersistResult { store ← state, storage_path ← fallback_path, error_message ← "", attempted ← false }
+    }
+    let StoragePath path_res ← resolve_storage_path()
+    if ¬ path_res.ok {
+        return ack_write_failure(state, intent.revision, path_res.error_message, "")
+    }
+    let apple.CallBool written ← apple.write_text(path_res.path, intent.payload)
+    if ¬ written.ok {
+        return ack_write_failure(state, intent.revision, format_host_error("write_text", written.error_message), path_res.path)
+    }
+    if ¬ written.value {
+        return ack_write_failure(state, intent.revision, "storage write failed", path_res.path)
+    }
+    let models.WriteAck ok_ack ← models.WriteAck { revision ← intent.revision, ok ← true, error_message ← "" }
+    let models.StoreState acked ← store.apply_write_ack(state, ok_ack)
+    return PersistResult { store ← acked, storage_path ← path_res.path, error_message ← "", attempted ← true }
+}
+
+fn effective_interval(int interval_ms) → int {
+    return when interval_ms ≻ 0 then interval_ms else DEFAULT_HEARTBEAT_MS
+}
+
+fn store_changed(models.StoreState before, models.StoreState after) → bool {
+    return before.revision ≢ after.revision or before.load_state ≢ after.load_state or before.dirty ≢ after.dirty
+}
+
+fn is_noop_transition(models.LifecycleState before, models.PhaseTransition trans) → bool {
+    let models.LifecycleActions a ← trans.actions
+    let models.LifecycleState after ← trans.state.lifecycle
+    return ¬ a.start_timer and ¬ a.stop_timer and ¬ a.flush_save.requested and before.phase ≡ after.phase and before.timer_running ≡ after.timer_running
+}
+
+fn finish_store_mutation(AppSession synced, models.StoreState next_store, string topic) → AppSession {
+    mut string err ← ""
+    if store_changed(synced.app.store, next_store) {
+        err ← notify_error(err, topic)
+    }
+    let models.AppState next_app ← models.AppState { store ← next_store, lifecycle ← synced.app.lifecycle }
+    return AppSession { app ← next_app, storage_path ← synced.storage_path, host_error ← err, timer_interval_ms ← synced.timer_interval_ms }
+}
+
+fn apply_transition_effects(models.PhaseTransition trans, string current_path, int interval_ms, string initial_err, string topic) → AppSession {
+    let TimerEffectResult timer_res ← execute_timer_actions(trans.state.lifecycle, trans.actions, interval_ms)
+    let PersistResult saved ← persist_intent(trans.state.store, trans.actions.flush_save, current_path)
+    mut string err ← join_error(initial_err, timer_res.error_message)
+    err ← join_error(err, saved.error_message)
+    err ← notify_error(err, topic)
+    let models.AppState next_app ← models.AppState { store ← saved.store, lifecycle ← timer_res.lifecycle }
+    return AppSession { app ← next_app, storage_path ← saved.storage_path, host_error ← err, timer_interval_ms ← interval_ms }
+}
+
+# --- Host-connected session operations (primary Swift entrypoints) ---
+@ public
+fn load_session(string initial_phase, int interval_ms) → AppSession {
+    let int interval ← effective_interval(interval_ms)
+    let StoragePath path_res ← resolve_storage_path()
+    let models.StoreState loaded_store ← load_store_from_path(path_res)
+    let models.PhaseTransition trans ← lifecycle.start_app(loaded_store, initial_phase)
+    let string initial_err ← when path_res.ok then "" else path_res.error_message
+    return apply_transition_effects(trans, path_res.path, interval, initial_err, "load")
+}
+
+@ public
+fn bootstrap_app(string initial_phase) → AppSession {
+    return load_session(initial_phase, DEFAULT_HEARTBEAT_MS)
+}
+
+@ public
+fn reload_session(AppSession session) → AppSession {
+    let AppSession synced ← sync_session(session)
+    let StoragePath path_res ← resolve_storage_path()
+    let models.StoreState loaded_store ← load_store_from_path(path_res)
+    mut string err ← when path_res.ok then "" else path_res.error_message
+    err ← notify_error(err, "load")
+    let models.AppState next_app ← models.AppState { store ← loaded_store, lifecycle ← synced.app.lifecycle }
+    return AppSession { app ← next_app, storage_path ← path_res.path, host_error ← err, timer_interval_ms ← synced.timer_interval_ms }
+}
+
+@ public
+fn session_phase(AppSession session, string phase) → AppSession {
+    let AppSession synced ← sync_session(session)
+    let models.PhaseTransition trans ← lifecycle.apply_phase(synced.app, phase)
+    if is_noop_transition(synced.app.lifecycle, trans) {
+        return AppSession { app ← trans.state, storage_path ← synced.storage_path, host_error ← synced.host_error, timer_interval_ms ← synced.timer_interval_ms }
+    }
+    return apply_transition_effects(trans, synced.storage_path, synced.timer_interval_ms, "", "phase")
+}
+
+@ public
+fn session_add_note(AppSession session, string title, string body) → AppSession {
+    let AppSession synced ← sync_session(session)
+    let models.StoreState next_store ← store.add_note(synced.app.store, title, body)
+    return finish_store_mutation(synced, next_store, "store")
+}
+
+@ public
+fn session_edit_note(AppSession session, int id, string title, string body) → AppSession {
+    let AppSession synced ← sync_session(session)
+    let models.NoteEdit edit ← models.NoteEdit { id ← id, title ← title, body ← body }
+    let models.StoreState next_store ← store.apply_edit(synced.app.store, edit)
+    return finish_store_mutation(synced, next_store, "store")
+}
+
+@ public
+fn session_delete_note(AppSession session, int id) → AppSession {
+    let AppSession synced ← sync_session(session)
+    let models.StoreState next_store ← store.delete_note(synced.app.store, id)
+    return finish_store_mutation(synced, next_store, "store")
+}
+
+@ public
+fn session_save(AppSession session) → AppSession {
+    let AppSession synced ← sync_session(session)
+    let models.SaveIntent intent ← store.save_intent(synced.app.store)
+    let PersistResult saved ← persist_intent(synced.app.store, intent, synced.storage_path)
+    mut string err ← saved.error_message
+    if saved.attempted {
+        err ← notify_error(err, "store")
+    }
+    let models.AppState next_app ← models.AppState { store ← saved.store, lifecycle ← synced.app.lifecycle }
+    return AppSession { app ← next_app, storage_path ← saved.storage_path, host_error ← err, timer_interval_ms ← synced.timer_interval_ms }
+}
+
+@ public
+fn session_snapshot(AppSession session) → AppSnapshot {
+    let AppSession synced ← sync_session(session)
+    let models.StoreState s ← synced.app.store
+    let models.LifecycleState lc ← synced.app.lifecycle
+    return AppSnapshot { load_state ← s.load_state, notes ← s.notes, note_count ← s.notes.length(), dirty ← s.dirty, revision ← s.revision, last_saved_revision ← s.last_saved_revision, load_error ← s.load_error, save_error ← s.save_error, host_error ← synced.host_error, is_protected ← models.is_protected(s), can_edit ← models.can_edit(s), phase ← lc.phase, timer_running ← lc.timer_running, timer_generation ← lc.timer_generation, active_timer_name ← lc.active_timer_name, tick_count ← lc.tick_count, storage_path ← synced.storage_path }
+}
+
+# --- Registered Host -> Faber timer callback answer ---
+answer 'app:tick' (string timer_name) → bool {
+    let LifecycleDecode decoded ← read_tick_lifecycle()
+    if ¬ decoded.ok {
+        return false
+    }
+    let models.AppState current ← models.AppState { store ← store.new_store(), lifecycle ← decoded.value }
+    let models.TickResult ticked ← lifecycle.apply_tick(current, timer_name)
+    if ¬ ticked.accepted {
+        return false
+    }
+    let apple.CallVoid persisted ← write_live_lifecycle(ticked.state.lifecycle)
+    if ¬ persisted.ok {
+        return false
+    }
+    let apple.CallVoid ? ← apple.notify_ui("tick")
+    return true
+}
+
+# --- Pure domain entrypoints ---
 @ public
 fn new_store() → models.StoreState {
     return store.new_store()
@@ -87,6 +542,7 @@ fn receive_tick(models.AppState state, string timer_name) → models.TickResult 
 }
 
 +++ faber test
+import from "./lifecycle"
 import from "./models"
 
 describe "hello-ios entry" {
@@ -132,5 +588,145 @@ describe "hello-ios entry" {
         assert ¬bg.actions.stop_timer
         assert bg.actions.flush_save.requested
         assert bg.actions.flush_save.revision ≡ 1
+    }
+}
+
+describe "storage path and checked read parsing" {
+    test "build_storage_path rejects empty and whitespace bases" {
+        let StoragePath empty_res ← build_storage_path("")
+        assert ¬empty_res.ok
+        assert empty_res.path ≡ ""
+        assert empty_res.error_message.length() ≻ 0
+
+        let StoragePath space_res ← build_storage_path("   \t  ")
+        assert ¬space_res.ok
+        assert space_res.path ≡ ""
+        assert space_res.error_message.length() ≻ 0
+    }
+
+    test "build_storage_path joins app-owned path without duplicate slashes" {
+        let StoragePath plain ← build_storage_path("/var/mobile/Application Support")
+        assert plain.ok
+        assert plain.path ≡ "/var/mobile/Application Support/org.faberlang.hello-ios/notes.v1"
+
+        let StoragePath trailing ← build_storage_path("/var/mobile/Application Support/")
+        assert trailing.ok
+        assert trailing.path ≡ "/var/mobile/Application Support/org.faberlang.hello-ios/notes.v1"
+    }
+
+    test "parse_checked_read distinguishes missing, empty ok, ok data, error and unknown" {
+        let models.StoreState seeded ← parse_checked_read("missing")
+        assert seeded.load_state ≡ models.LOAD_SEEDED
+        assert seeded.dirty
+
+        let models.StoreState empty_ok ← parse_checked_read("ok\n")
+        assert empty_ok.load_state ≡ models.LOAD_LOADED
+        assert empty_ok.notes.length() ≡ 0
+        assert ¬empty_ok.dirty
+
+        let models.StoreState populated ← parse_checked_read("ok\nv1\n3\tNote\tBody")
+        assert populated.load_state ≡ models.LOAD_LOADED
+        assert populated.notes.length() ≡ 1
+        assert populated.notes[0].id ≡ 3
+        assert populated.notes[0].title ≡ "Note"
+
+        let models.StoreState sentinel_literal ← parse_checked_read("ok\nmissing")
+        assert models.is_protected(sentinel_literal)
+        assert sentinel_literal.load_error.length() ≻ 0
+
+        let models.StoreState err_res ← parse_checked_read("error\npermission denied")
+        assert models.is_protected(err_res)
+        assert err_res.load_error ≡ "read failed: permission denied"
+
+        let models.StoreState err_empty ← parse_checked_read("error\n")
+        assert models.is_protected(err_empty)
+        assert err_empty.load_error.length() ≻ 0
+
+        let models.StoreState unknown1 ← parse_checked_read("")
+        assert models.is_protected(unknown1)
+        assert unknown1.load_error.length() ≻ 0
+
+        let models.StoreState unknown2 ← parse_checked_read("ok")
+        assert models.is_protected(unknown2)
+        assert unknown2.load_error.length() ≻ 0
+    }
+}
+
+describe "effect boundary with unavailable routes" {
+    test "resolve_storage_path fails explicitly when host is unavailable" {
+        let StoragePath res ← resolve_storage_path()
+        assert ¬res.ok
+        assert res.path ≡ ""
+        assert res.error_message.length() ≻ 0
+    }
+
+    test "load_session enters protected error state without seeding or crashing" {
+        let AppSession session ← load_session("active", 50)
+        let AppSnapshot snap ← session_snapshot(session)
+        assert snap.is_protected
+        assert ¬snap.can_edit
+        assert snap.load_state ≡ models.LOAD_ERROR
+        assert snap.load_error.length() ≻ 0
+        assert snap.host_error.length() ≻ 0
+        assert snap.note_count ≡ 0
+        assert ¬snap.dirty
+        assert ¬snap.timer_running
+        assert snap.active_timer_name ≡ ""
+    }
+
+    test "session_save surfaces write failure and preserves dirty state" {
+        let models.StoreState seeded ← load_store("missing", "")
+        let AppSession session ← AppSession {
+            app ← models.AppState { store ← seeded, lifecycle ← lifecycle.new_lifecycle() },
+            storage_path ← "/tmp/unreachable/org.faberlang.hello-ios/notes.v1",
+            host_error ← "",
+            timer_interval_ms ← 50
+        }
+        let AppSession after_save ← session_save(session)
+        let AppSnapshot snap ← session_snapshot(after_save)
+        assert snap.dirty
+        assert snap.save_error.length() ≻ 0
+        assert snap.host_error.length() ≻ 0
+        assert snap.last_saved_revision ≡ 0
+    }
+
+    test "session_save refuses to write when store is clean or protected" {
+        let models.StoreState clean ← load_store("ok", "v1\n1\tTitle\tBody")
+        let AppSession clean_session ← AppSession {
+            app ← models.AppState { store ← clean, lifecycle ← lifecycle.new_lifecycle() },
+            storage_path ← "",
+            host_error ← "",
+            timer_interval_ms ← 50
+        }
+        let AppSession after_clean ← session_save(clean_session)
+        assert after_clean.app.store.save_error ≡ ""
+        assert after_clean.host_error ≡ ""
+
+        let models.StoreState protected ← load_store("error", "corrupt")
+        let AppSession protected_session ← AppSession {
+            app ← models.AppState { store ← protected, lifecycle ← lifecycle.new_lifecycle() },
+            storage_path ← "",
+            host_error ← "",
+            timer_interval_ms ← 50
+        }
+        let AppSession after_protected ← session_save(protected_session)
+        assert after_protected.app.store.save_error ≡ ""
+        assert after_protected.host_error ≡ ""
+    }
+
+    test "lifecycle decode rejects malformed or incomplete tokens" {
+        assert ¬decode_lifecycle("").ok
+        assert ¬decode_lifecycle("active\t1\t1").ok
+        assert ¬decode_lifecycle("bogus\t1\t1\theartbeat-1\t0").ok
+        assert ¬decode_lifecycle("active\tmaybe\t1\theartbeat-1\t0").ok
+        assert ¬decode_lifecycle("active\t1\t-1\theartbeat-1\t0").ok
+        assert ¬decode_lifecycle("active\t1\t1\theartbeat-1\tabc").ok
+        let LifecycleDecode valid ← decode_lifecycle("active\t1\t2\theartbeat-2\t7")
+        assert valid.ok
+        assert valid.value.phase ≡ models.PHASE_ACTIVE
+        assert valid.value.timer_running
+        assert valid.value.timer_generation ≡ 2
+        assert valid.value.active_timer_name ≡ "heartbeat-2"
+        assert valid.value.tick_count ≡ 7
     }
 }

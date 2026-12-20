@@ -1,0 +1,178 @@
++++ toml
+locale = "en"
+
++++ faber
+# Minimal Apple host contracts consumed by hello-ios and implemented by `FaberAppleHost`.
+
+answer 'apple:fs/app_support_dir' () external → string
+
+answer 'apple:fs/read_text_checked' (string path) external → string
+
+answer 'apple:fs/write_text' (list<string> args) external → bool
+
+answer 'apple:app/start_timer' (list<string> args) external → void
+
+answer 'apple:app/stop_timer' (string name) external → void
+
+answer 'apple:app/notify_ui' (string topic) external → void
+
+answer 'apple:defaults/get_string' (string key) external → string
+
+answer 'apple:defaults/set_string' (list<string> args) external → void
+
+@ public
+class CallString {
+    let bool ok
+    let string value
+    let string error_message
+}
+
+@ public
+class CallBool {
+    let bool ok
+    let bool value
+    let string error_message
+}
+
+@ public
+class CallVoid {
+    let bool ok
+    let string error_message
+}
+
+@ public
+fn app_support_dir() → CallString {
+    do {
+        let string dir ← call 'apple:fs/app_support_dir'
+        return CallString { ok ← true, value ← dir, error_message ← "" }
+    }
+    catch err {
+        return CallString { ok ← false, value ← "", error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn read_text_checked(string path) → string {
+    do {
+        return call 'apple:fs/read_text_checked' (path)
+    }
+    catch err {
+        return "error\nhost unavailable: §"(err)
+    }
+}
+
+@ public
+fn write_text(string path, string content) → CallBool {
+    do {
+        let bool written ← call 'apple:fs/write_text' ([path, content])
+        return CallBool { ok ← true, value ← written, error_message ← "" }
+    }
+    catch err {
+        return CallBool { ok ← false, value ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn start_timer(string name, int interval_ms, bool repeats, string callback_route) → CallVoid {
+    let string rep ← when repeats then "true" else "false"
+    do {
+        call 'apple:app/start_timer' ([name, "§"(interval_ms), rep, callback_route])
+        return CallVoid { ok ← true, error_message ← "" }
+    }
+    catch err {
+        return CallVoid { ok ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn stop_timer(string name) → CallVoid {
+    do {
+        call 'apple:app/stop_timer' (name)
+        return CallVoid { ok ← true, error_message ← "" }
+    }
+    catch err {
+        return CallVoid { ok ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn notify_ui(string topic) → CallVoid {
+    do {
+        call 'apple:app/notify_ui' (topic)
+        return CallVoid { ok ← true, error_message ← "" }
+    }
+    catch err {
+        return CallVoid { ok ← false, error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn defaults_get_string(string key) → CallString {
+    do {
+        let string val ← call 'apple:defaults/get_string' (key)
+        return CallString { ok ← true, value ← val, error_message ← "" }
+    }
+    catch err {
+        return CallString { ok ← false, value ← "", error_message ← "§"(err) }
+    }
+}
+
+@ public
+fn defaults_set_string(string key, string value) → CallVoid {
+    do {
+        call 'apple:defaults/set_string' ([key, value])
+        return CallVoid { ok ← true, error_message ← "" }
+    }
+    catch err {
+        return CallVoid { ok ← false, error_message ← "§"(err) }
+    }
+}
+
++++ faber test
+describe "apple boundary without host" {
+    test "app_support_dir fails closed with explicit error" {
+        let CallString res ← app_support_dir()
+        assert ¬res.ok
+        assert res.value ≡ ""
+        assert res.error_message.length() ≻ 0
+    }
+
+    test "read_text_checked fails closed with error prefix and never returns missing" {
+        let string res ← read_text_checked("/tmp/any/notes.v1")
+        assert res.starts_with("error\n")
+        assert res ≢ "missing"
+        assert ¬res.starts_with("ok\n")
+    }
+
+    test "write_text fails closed with explicit error" {
+        let CallBool res ← write_text("/tmp/any/notes.v1", "v1\n1\tA\tB")
+        assert ¬res.ok
+        assert ¬res.value
+        assert res.error_message.length() ≻ 0
+    }
+
+    test "timer and ui notification routes fail closed with explicit errors" {
+        let CallVoid started ← start_timer("heartbeat-1", 1000, true, "@faberlang/hello-ios:tick")
+        assert ¬started.ok
+        assert started.error_message.length() ≻ 0
+
+        let CallVoid stopped ← stop_timer("heartbeat-1")
+        assert ¬stopped.ok
+        assert stopped.error_message.length() ≻ 0
+
+        let CallVoid notified ← notify_ui("state")
+        assert ¬notified.ok
+        assert notified.error_message.length() ≻ 0
+    }
+
+    test "defaults routes fail closed with explicit errors" {
+        let CallString got ← defaults_get_string("hello_ios.lifecycle")
+        assert ¬got.ok
+        assert got.value ≡ ""
+        assert got.error_message.length() ≻ 0
+
+        let CallVoid set_res ← defaults_set_string("hello_ios.lifecycle", "active\t1\t1\theartbeat-1\t0")
+        assert ¬set_res.ok
+        assert set_res.error_message.length() ≻ 0
+    }
+}

@@ -1,6 +1,6 @@
 # hello-ios
 
-A pure Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/main.fab`) that serves as the core for the iOS reference app. Host bindings and the SwiftUI shell are added in follow-up PRs.
+A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/apple.fab`, `src/main.fab`) that serves as the core for the iOS reference app. The XcodeGen SwiftUI shell is added in follow-up PRs.
 
 ## Record Format
 
@@ -23,14 +23,25 @@ A pure Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`
 - **Stale tick rejection & purity:** `receive_tick` accepts a tick only while `active` with `timer_running == true` and an exact match on `active_timer_name`. Wrong-name, paused, and late ticks from earlier activations are rejected, and accepted ticks never dirty the note store.
 - **Background flush:** transitioning into `background` (including after `inactive`) delegates `flush_save` to `background_save_intent` so clean, unloaded, and protected error stores never emit writes.
 
+## Apple Host Boundary
+
+- **Route aliases (`faber.toml`):** `apple = "@faberlang/apple"` and `app = "@faberlang/hello-ios"`.
+- **Minimal matching contracts (`src/apple.fab`):** `apple:fs/app_support_dir`, `apple:fs/read_text_checked`, `apple:fs/write_text`, `apple:app/start_timer`, `apple:app/stop_timer`, `apple:app/notify_ui`, `apple:defaults/get_string`, and `apple:defaults/set_string`. `FaberAppleHost` conforms directly to the generated `FaberHost` protocol.
+- **App-owned storage:** resolves `<app_support_dir>/org.faberlang.hello-ios/notes.v1`; empty or failed base directory calls enter the protected `error` state without reading or writing.
+- **Registered tick answer:** `answer 'app:tick'` (`@faberlang/hello-ios:tick`) runs `lifecycle.apply_tick` in Faber, rejects stale/paused/wrong-name callbacks with zero UI invalidations, persists accepted ticks, and notifies Swift via `apple:app/notify_ui("tick")`.
+- **Swift-facing session operations:** `load_session`, `bootstrap_app`, `reload_session`, `session_phase`, `session_add_note`, `session_edit_note`, `session_delete_note`, `session_save`, and `session_snapshot`.
+
 ## Fast Loop
 
 ```bash
 # Type-check and run co-located tests (primary fast loop)
-faber check examples/hello-ios && faber test examples/hello-ios
+faber check examples/hello-ios/src/main.fab && faber test examples/hello-ios
 
 # Emit a Swift 6 library file outside Git (keep generated output untracked)
 faber emit --package -t swift --library examples/hello-ios -o /tmp/GeneratedHelloIOS.swift
+
+# Run the generated Swift 6 host, callback, timer, and byte-preservation test
+./scripta/hello-ios-probe
 ```
 
 Generated Swift files such as `host/Generated*.swift` are ignored by `.gitignore`.

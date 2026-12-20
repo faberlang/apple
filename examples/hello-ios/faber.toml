@@ -9,3 +9,7 @@ locale = "en"
 [paths]
 source = "src"
 entry = "main.fab"
+
+[routes]
+apple = "@faberlang/apple"
+app = "@faberlang/hello-ios"
