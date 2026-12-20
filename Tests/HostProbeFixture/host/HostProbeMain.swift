@@ -302,6 +302,10 @@ struct HostProbeCLI {
             verifyIOSWebAuthMatrix(context: context, record: record)
         }
 
+        if selectedCases.contains(where: { $0.name == "apple:json/batch" }) {
+            verifyJSONBatchMatrix(context: context, record: record)
+        }
+
         if failed > 0 {
             fputs("Host probe failed: \(failed) failure(s), \(passed) pass(es) across \(selectedCases.count) case(s).\n", stderr)
             exit(1)
@@ -879,6 +883,47 @@ struct HostProbeCLI {
                         },
                         readResult: { sermo in
                             try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:json/batch",
+                shortRoute: "apple:json/batch",
+                canonicalRoute: "@faberlang/apple:json/batch",
+                answerRoute: "@faberlang/apple-host-probe:json_batch",
+                wrapperFallback: encodeByteFramed([]),
+                wrongOpener: 42,
+                prepare: { _ in
+                    let doc = #"{"ok":true,"empty":null,"arr":[10,20],"obj":{"z":2,"a":1},"label":"café"}"#
+                    let opsAndPaths = [
+                        "has", "ok",
+                        "get", "label",
+                        "len", "arr",
+                        "raw", "obj",
+                        "raw", "empty",
+                        "get", "missing",
+                        "get", "label",
+                    ]
+                    let opener = [doc] + opsAndPaths
+                    let expectedList = ["true", "café", "2", #"{"a":1,"z":2}"#, "null", "", "café"]
+                    return RouteProbeExecution(
+                        expected: encodeByteFramed(expectedList),
+                        validOpener: opener,
+                        invokeWrapper: {
+                            encodeByteFramed(probe_json_batch(json_str: doc, ops_and_paths: opsAndPaths))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:json_batch",
+                                opener: opener
+                            ) as? [String] else {
+                                throw ProbeError(message: "answer route did not return [String]")
+                            }
+                            return encodeByteFramed(value)
+                        },
+                        readResult: { sermo in
+                            encodeByteFramed(try sermo.readValue([String].self))
                         }
                     )
                 }
@@ -2385,6 +2430,134 @@ struct HostProbeCLI {
             }
         }
     }
+
+    private static func verifyJSONBatchMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        record("apple:json/batch :: matrix-generated-and-dynamic-bytes") {
+            let nfcWord = "caf\u{00E9}"
+            let nfdWord = "cafe\u{0301}"
+            let nfcDoc = "{\"label\":\"\(nfcWord)\",\"ok\":true,\"nullv\":null,\"items\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"obj\":{\"z\":1,\"a\":2}}"
+            let nfdDoc = "{\"label\":\"\(nfdWord)\",\"ok\":true,\"nullv\":null,\"items\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"obj\":{\"z\":1,\"a\":2}}"
+            let opsAndPaths = [
+                "get", "label",
+                "has", "ok",
+                "has", "nullv",
+                "raw", "nullv",
+                "get", "missing",
+                "len", "items",
+                "get", "items.1.id",
+                "get", "items.9.id",
+                "raw", "obj",
+                "get", "label", // duplicate
+            ]
+
+            for (label, doc) in [("nfc", nfcDoc), ("nfd", nfdDoc), ("nfc-again", nfcDoc), ("invalid", "{bad")] {
+                let expected: [String]
+                if label == "invalid" {
+                    expected = ["", "false", "false", "", "", "0", "", "", "", ""]
+                } else {
+                    let word = label == "nfd" ? nfdWord : nfcWord
+                    expected = [word, "true", "false", "null", "", "2", "b", "", #"{"a":2,"z":1}"#, word]
+                }
+                let wantBytes = expected.map { Data($0.utf8) }
+                let fullOpener = [doc] + opsAndPaths
+
+                FaberSermo.reset()
+                faberInstallRoutes()
+                installFaberHost(context.host)
+                let genOut = probe_json_batch(json_str: doc, ops_and_paths: opsAndPaths)
+                try expect(
+                    genOut.map { Data($0.utf8) } == wantBytes,
+                    "\(label): generated wrapper UTF-8 bytes mismatch"
+                )
+                guard let answerOut = try FaberSermo.answer(
+                    "@faberlang/apple-host-probe:json_batch",
+                    opener: fullOpener
+                ) as? [String] else {
+                    throw ProbeError(message: "\(label): answer route did not return [String]")
+                }
+                try expect(
+                    answerOut.map { Data($0.utf8) } == wantBytes,
+                    "\(label): generated answer route UTF-8 bytes mismatch"
+                )
+
+                FaberSermo.reset()
+                context.host.install()
+                for route in ["apple:json/batch", "@faberlang/apple:json/batch"] {
+                    let dynOut = try FaberSermo.open(route, opener: fullOpener).readValue([String].self)
+                    try expect(
+                        dynOut.map { Data($0.utf8) } == wantBytes,
+                        "\(label): \(route) UTF-8 bytes mismatch"
+                    )
+                }
+            }
+
+            // Empty query list returns [] on both generated and dynamic paths.
+            FaberSermo.reset()
+            faberInstallRoutes()
+            installFaberHost(context.host)
+            try expect(probe_json_batch(json_str: nfcDoc, ops_and_paths: []).isEmpty, "empty generated batch must return []")
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:json/batch", "@faberlang/apple:json/batch"] {
+                let emptyOut = try FaberSermo.open(route, opener: [nfcDoc]).readValue([String].self)
+                try expect(emptyOut.isEmpty, "empty \(route) batch must return []")
+            }
+        }
+
+        record("apple:json/batch :: matrix-malformed-openers") {
+            let doc = #"{"ok":true}"#
+            let badOpeners: [[String]] = [
+                [],
+                [doc, "has"],
+                [doc, "get", "ok", "len"],
+                [doc, "bogus", "ok"],
+                [doc, "HAS", "ok"],
+                [doc, "", "ok"],
+            ]
+
+            // Generated FaberHost binding rejects malformed openers and wrapper falls back to [].
+            faberInstallRoutes()
+            installFaberHost(context.host)
+            for bad in badOpeners {
+                try expectFault(kind: "invalid_argument") {
+                    _ = try FaberSermo.open("@faberlang/apple:json/batch", opener: bad).readValue([String].self)
+                }
+            }
+            try expect(probe_json_batch(json_str: doc, ops_and_paths: ["has"]).isEmpty, "odd-length wrapper must fall back to []")
+            try expect(probe_json_batch(json_str: doc, ops_and_paths: ["bogus", "ok"]).isEmpty, "unknown-op wrapper must fall back to []")
+            try expectFault(kind: "wrong_type") {
+                _ = try FaberSermo.open("@faberlang/apple:json/batch", opener: nil).readValue([String].self)
+            }
+
+            // Both dynamic aliases reject malformed openers and wrong types identically.
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:json/batch", "@faberlang/apple:json/batch"] {
+                for bad in badOpeners {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(route, opener: bad).readValue([String].self)
+                    }
+                }
+                for wrong in [nil as Any?, 42 as Any?, doc as Any?] {
+                    try expectFault(kind: "wrong_type") {
+                        _ = try FaberSermo.open(route, opener: wrong).readValue([String].self)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private func encodeByteFramed(_ values: [String]) -> String {
+    var out = "\(values.count):"
+    for value in values {
+        out.append("\(value.utf8.count):")
+        out.append(value)
+    }
+    return out
 }
 
 private struct ProbeError: Error, CustomStringConvertible {

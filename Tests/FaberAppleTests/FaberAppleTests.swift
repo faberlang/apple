@@ -1816,4 +1816,286 @@ final class FaberAppleTests: XCTestCase {
         }
     }
     #endif
+
+    // MARK: - apple:json/batch parity & contract tests (#31)
+
+    func testJSONBatchByteExactParityAndUnicode() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        func legacyBytes(json: String, query: FaberAppleJSON.Query) -> Data {
+            let text: String
+            switch query.op {
+            case .has:
+                text = FaberAppleJSON.has(json: json, path: query.path) ? "true" : "false"
+            case .get:
+                text = FaberAppleJSON.get(json: json, path: query.path)
+            case .len:
+                text = String(FaberAppleJSON.len(json: json, path: query.path))
+            case .raw:
+                text = FaberAppleJSON.raw(json: json, path: query.path)
+            }
+            return Data(text.utf8)
+        }
+
+        func encodeOpener(json: String, queries: [FaberAppleJSON.Query]) -> [String] {
+            var args: [String] = []
+            args.reserveCapacity(1 + queries.count * 2)
+            args.append(json)
+            for query in queries {
+                args.append(query.op.rawValue)
+                args.append(query.path)
+            }
+            return args
+        }
+
+        func assertBatchParity(
+            _ label: String,
+            json: String,
+            queries: [FaberAppleJSON.Query],
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) throws {
+            let expectedBytes = queries.map { legacyBytes(json: json, query: $0) }
+            let directOut = FaberAppleJSON.batch(json: json, queries: queries)
+            let shortOut = try FaberSermo.open(
+                "apple:json/batch",
+                opener: encodeOpener(json: json, queries: queries)
+            ).readValue([String].self)
+            let canonOut = try FaberSermo.open(
+                "@faberlang/apple:json/batch",
+                opener: encodeOpener(json: json, queries: queries)
+            ).readValue([String].self)
+
+            XCTAssertEqual(directOut.count, expectedBytes.count, "\(label): direct count mismatch", file: file, line: line)
+            XCTAssertEqual(shortOut.count, expectedBytes.count, "\(label): short alias count mismatch", file: file, line: line)
+            XCTAssertEqual(canonOut.count, expectedBytes.count, "\(label): canonical alias count mismatch", file: file, line: line)
+
+            for idx in 0..<expectedBytes.count {
+                let want = expectedBytes[idx]
+                let desc = "\(label)[\(idx)] \(queries[idx].op.rawValue)(\(String(reflecting: queries[idx].path)))"
+                XCTAssertEqual(Data(directOut[idx].utf8), want, "\(desc): direct bytes mismatch", file: file, line: line)
+                XCTAssertEqual(Data(shortOut[idx].utf8), want, "\(desc): short alias bytes mismatch", file: file, line: line)
+                XCTAssertEqual(Data(canonOut[idx].utf8), want, "\(desc): canonical alias bytes mismatch", file: file, line: line)
+            }
+        }
+
+        // Complex document covering booleans, numbers, null vs missing, arrays/invalid indices,
+        // escaped text, slashes, emoji, and unsorted nested object keys.
+        let complexDoc = """
+        {
+          "ok": true,
+          "off": false,
+          "zero": 0,
+          "one": 1,
+          "neg": -42,
+          "ratio": 3.5,
+          "exp": 1.25e2,
+          "empty": null,
+          "escaped": "hi \\"faber\\" \\\\\\b\\f\\n\\r\\t\\u0007https://a/b — 🚀",
+          "nested": { "z": 1, "a": { "d": true, "b": false }, "title": "Salve" },
+          "items": [
+            { "id": "r1", "tags": ["a", "b"] },
+            { "id": "r2", "tags": [] }
+          ]
+        }
+        """
+        let complexQueries: [FaberAppleJSON.Query] = [
+            .init(op: .has, path: ""),
+            .init(op: .has, path: "ok"),
+            .init(op: .has, path: "off"),
+            .init(op: .has, path: "empty"),
+            .init(op: .has, path: "missing"),
+            .init(op: .has, path: "empty.child"),
+            .init(op: .has, path: "nested..a"),
+            .init(op: .has, path: ".ok"),
+            .init(op: .has, path: "ok."),
+            .init(op: .has, path: "items.0.id"),
+            .init(op: .has, path: "items.1.id"),
+            .init(op: .has, path: "items.9.id"),
+            .init(op: .has, path: "items.-1.id"),
+            .init(op: .has, path: "items.nope"),
+            .init(op: .has, path: "items.٢.id"),
+            .init(op: .has, path: "items.0.id.deeper"),
+            .init(op: .get, path: "ok"),
+            .init(op: .get, path: "off"),
+            .init(op: .get, path: "zero"),
+            .init(op: .get, path: "one"),
+            .init(op: .get, path: "neg"),
+            .init(op: .get, path: "ratio"),
+            .init(op: .get, path: "exp"),
+            .init(op: .get, path: "empty"),
+            .init(op: .get, path: "missing"),
+            .init(op: .get, path: "escaped"),
+            .init(op: .get, path: "nested"),
+            .init(op: .get, path: "items.0.tags.1"),
+            .init(op: .get, path: "items.0.tags.2"),
+            .init(op: .get, path: "items.-1"),
+            .init(op: .len, path: ""),
+            .init(op: .len, path: "items"),
+            .init(op: .len, path: "items.0.tags"),
+            .init(op: .len, path: "items.1.tags"),
+            .init(op: .len, path: "nested"),
+            .init(op: .len, path: "nested.title"),
+            .init(op: .len, path: "empty"),
+            .init(op: .len, path: "missing"),
+            .init(op: .raw, path: ""),
+            .init(op: .raw, path: "nested"),
+            .init(op: .raw, path: "nested.a"),
+            .init(op: .raw, path: "escaped"),
+            .init(op: .raw, path: "empty"),
+            .init(op: .raw, path: "missing"),
+            .init(op: .raw, path: "items.0.tags"),
+            .init(op: .raw, path: "ok"),
+            .init(op: .raw, path: "off"),
+            .init(op: .raw, path: "zero"),
+        ]
+        try assertBatchParity("complex", json: complexDoc, queries: complexQueries)
+
+        // Invalid JSON and empty documents.
+        let rootQueries: [FaberAppleJSON.Query] = [
+            .init(op: .has, path: ""),
+            .init(op: .has, path: "ok"),
+            .init(op: .get, path: ""),
+            .init(op: .get, path: "ok"),
+            .init(op: .len, path: ""),
+            .init(op: .raw, path: ""),
+        ]
+        for (label, badDoc) in [
+            ("invalid_brace", "{not valid"),
+            ("invalid_empty", ""),
+            ("invalid_truncated_array", "[1,2"),
+            ("invalid_trailing_comma", "{\"a\":1,}"),
+        ] {
+            try assertBatchParity(label, json: badDoc, queries: rootQueries)
+        }
+
+        // JSON fragments.
+        for (label, fragment) in [
+            ("frag_null", "null"),
+            ("frag_true", "true"),
+            ("frag_false", "false"),
+            ("frag_zero", "0"),
+            ("frag_int", "42"),
+            ("frag_float", "-3.5"),
+            ("frag_string", "\"hello \\\"world\\\"\""),
+            ("frag_empty_array", "[]"),
+            ("frag_empty_object", "{}"),
+        ] {
+            try assertBatchParity(label, json: fragment, queries: rootQueries)
+        }
+
+        // Alternating NFC / NFD Unicode-equivalent documents with distinct UTF-8 bytes.
+        let nfcWord = "caf\u{00E9}"      // 63 61 66 C3 A9
+        let nfdWord = "cafe\u{0301}"     // 63 61 66 65 CC 81
+        let nfcDoc = "{\"label\":\"\(nfcWord)\",\"nested\":{\"name\":\"na\u{00EF}ve\",\"ok\":true}}"
+        let nfdDoc = "{\"label\":\"\(nfdWord)\",\"nested\":{\"name\":\"nai\u{0308}ve\",\"ok\":true}}"
+
+        // Sanity: Swift String considers them equal, while UTF-8 bytes differ.
+        XCTAssertEqual(nfcDoc, nfdDoc)
+        XCTAssertNotEqual(Data(nfcDoc.utf8), Data(nfdDoc.utf8))
+
+        let unicodeQueries: [FaberAppleJSON.Query] = [
+            .init(op: .has, path: "label"),
+            .init(op: .get, path: "label"),
+            .init(op: .get, path: "nested.name"),
+            .init(op: .raw, path: "label"),
+            .init(op: .raw, path: "nested"),
+            .init(op: .raw, path: ""),
+        ]
+        var seenNFCGet: Data?
+        var seenNFDGet: Data?
+        for round in 0..<4 {
+            let isNFC = round % 2 == 0
+            let doc = isNFC ? nfcDoc : nfdDoc
+            try assertBatchParity("unicode_round_\(round)_\(isNFC ? "nfc" : "nfd")", json: doc, queries: unicodeQueries)
+            let getBytes = Data(FaberAppleJSON.batch(json: doc, queries: [.init(op: .get, path: "label")])[0].utf8)
+            if isNFC {
+                seenNFCGet = getBytes
+            } else {
+                seenNFDGet = getBytes
+            }
+        }
+        XCTAssertEqual(seenNFCGet, Data(nfcWord.utf8))
+        XCTAssertEqual(seenNFDGet, Data(nfdWord.utf8))
+        XCTAssertNotEqual(seenNFCGet, seenNFDGet)
+    }
+
+    func testJSONBatchOrderDuplicatesMissesEmptyAndMalformedOpeners() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        let doc = #"{"a":"first","b":null,"arr":[10,20],"obj":{"y":2,"x":1}}"#
+
+        // Order, duplicates, and per-item misses in one batch.
+        let queries: [FaberAppleJSON.Query] = [
+            .init(op: .get, path: "arr.1"),
+            .init(op: .get, path: "missing"),
+            .init(op: .get, path: "a"),
+            .init(op: .has, path: "b"),
+            .init(op: .raw, path: "b"),
+            .init(op: .get, path: "a"),       // duplicate
+            .init(op: .len, path: "arr"),
+            .init(op: .len, path: "missing"),
+            .init(op: .raw, path: "obj"),
+            .init(op: .get, path: "arr.1"),   // duplicate
+            .init(op: .has, path: "arr.99"),
+            .init(op: .len, path: "arr"),     // duplicate
+        ]
+        let expected = [
+            "20",
+            "",
+            "first",
+            "false",
+            "null",
+            "first",
+            "2",
+            "0",
+            #"{"x":1,"y":2}"#,
+            "20",
+            "false",
+            "2",
+        ]
+        let actual = FaberAppleJSON.batch(json: doc, queries: queries)
+        XCTAssertEqual(actual.map { Data($0.utf8) }, expected.map { Data($0.utf8) })
+
+        // Empty query list returns [] for valid and invalid JSON without failing.
+        XCTAssertEqual(FaberAppleJSON.batch(json: doc, queries: []), [])
+        XCTAssertEqual(FaberAppleJSON.batch(json: "{bad", queries: []), [])
+        XCTAssertEqual(try FaberSermo.open("apple:json/batch", opener: [doc]).readValue([String].self), [])
+        XCTAssertEqual(try FaberSermo.open("@faberlang/apple:json/batch", opener: ["{bad"]).readValue([String].self), [])
+
+        // Malformed openers fail closed on both dynamic aliases.
+        for route in ["apple:json/batch", "@faberlang/apple:json/batch"] {
+            for badArgs in [
+                [],
+                [doc, "has"],
+                [doc, "get", "a", "len"],
+                [doc, "bogus", "a"],
+                [doc, "HAS", "a"],
+                [doc, "", "a"],
+            ] {
+                XCTAssertThrowsError(
+                    try FaberSermo.open(route, opener: badArgs).readValue([String].self),
+                    "\(route) must reject malformed args \(badArgs)"
+                ) { error in
+                    guard let fault = error as? FaberSermoFault else {
+                        return XCTFail("expected FaberSermoFault, got \(error)")
+                    }
+                    XCTAssertEqual(fault.kind, "invalid_argument")
+                }
+            }
+            for wrongType in [nil as Any?, 42 as Any?, doc as Any?] {
+                XCTAssertThrowsError(
+                    try FaberSermo.open(route, opener: wrongType).readValue([String].self),
+                    "\(route) must reject wrong opener type"
+                ) { error in
+                    guard let fault = error as? FaberSermoFault else {
+                        return XCTFail("expected FaberSermoFault, got \(error)")
+                    }
+                    XCTAssertEqual(fault.kind, "wrong_type")
+                }
+            }
+        }
+    }
 }

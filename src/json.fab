@@ -10,6 +10,12 @@ answer 'apple:json/get' (list<string> args) external → string
 answer 'apple:json/len' (list<string> args) external → int
 answer 'apple:json/raw' (list<string> args) external → string
 answer 'apple:json/quote' (string text) external → string
+# Ordered parse-once multi-read batch:
+# args = [json_str, op0, dot_path0, op1, dot_path1, ...]
+# where op is "has", "get", "len", or "raw".
+# Returns one string per query in input order ("true"/"false" for has,
+# decimal count for len, exact single-read text for get/raw).
+answer 'apple:json/batch' (list<string> args) external → list<string>
 
 @ public
 fn has(string json_str, string dot_path) → bool {
@@ -34,4 +40,13 @@ fn raw(string json_str, string dot_path) → string {
 @ public
 fn quote(string text) → string {
     return call 'apple:json/quote' (text) ⊥ «""»
+}
+
+@ public
+fn batch(string json_str, list<string> ops_and_paths) → list<string> {
+    mut list<string> args ← [json_str]
+    for from ops_and_paths let item {
+        args.append(item)
+    }
+    return call 'apple:json/batch' (args) ⊥ []
 }

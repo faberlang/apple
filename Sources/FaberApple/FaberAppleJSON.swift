@@ -5,22 +5,43 @@ import Foundation
 /// Supports dot-separated object keys and numeric array indices (e.g. `"items.0.id"`),
 /// matching `faberlang/cloudflare`'s JSON path conventions.
 public enum FaberAppleJSON {
+    /// Supported single-read operations within a parse-once batch.
+    public enum QueryOp: String, Sendable, Equatable {
+        case has
+        case get
+        case len
+        case raw
+    }
+
+    /// A single dot-path query executed during `batch(json:queries:)`.
+    public struct Query: Sendable, Equatable {
+        public let op: QueryOp
+        public let path: String
+
+        public init(op: QueryOp, path: String) {
+            self.op = op
+            self.path = path
+        }
+    }
+
     private enum LookupResult {
         case missing
         case found(Any)
     }
 
-    private static func resolve(json: String, path: String) -> LookupResult {
-        guard let data = json.data(using: .utf8),
-              var current = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        else {
-            return .missing
+    private static func parse(_ json: String) -> Any? {
+        guard let data = json.data(using: .utf8) else {
+            return nil
         }
+        return try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+    }
 
+    private static func traverse(root: Any, path: String) -> LookupResult {
         if path.isEmpty {
-            return .found(current)
+            return .found(root)
         }
 
+        var current = root
         for rawSegment in path.split(separator: ".", omittingEmptySubsequences: false) {
             let segment = String(rawSegment)
             if segment.isEmpty {
@@ -51,8 +72,62 @@ public enum FaberAppleJSON {
         return .found(current)
     }
 
+    private static func resolve(json: String, path: String) -> LookupResult {
+        guard let root = parse(json) else {
+            return .missing
+        }
+        return traverse(root: root, path: path)
+    }
+
     private static func isJSONBool(_ number: NSNumber) -> Bool {
         CFGetTypeID(number) == CFBooleanGetTypeID()
+    }
+
+    private static func getString(_ value: Any) -> String {
+        if value is NSNull {
+            return ""
+        }
+        if let str = value as? String {
+            return str
+        }
+        if let num = value as? NSNumber {
+            if isJSONBool(num) {
+                return num.boolValue ? "true" : "false"
+            }
+            return num.stringValue
+        }
+        return serializeValue(value)
+    }
+
+    private static func containerLength(_ value: Any) -> Int {
+        if let array = value as? [Any] {
+            return array.count
+        }
+        if let dict = value as? [String: Any] {
+            return dict.count
+        }
+        return 0
+    }
+
+    private static func evaluateString(root: Any?, op: QueryOp, path: String) -> String {
+        guard let root, case .found(let value) = traverse(root: root, path: path) else {
+            switch op {
+            case .has: return "false"
+            case .get: return ""
+            case .len: return "0"
+            case .raw: return ""
+            }
+        }
+        switch op {
+        case .has:
+            return !(value is NSNull) ? "true" : "false"
+        case .get:
+            return getString(value)
+        case .len:
+            return String(containerLength(value))
+        case .raw:
+            return serializeValue(value)
+        }
     }
 
     private static func serializeValue(_ value: Any) -> String {
@@ -94,19 +169,7 @@ public enum FaberAppleJSON {
         guard case .found(let value) = resolve(json: json, path: path) else {
             return ""
         }
-        if value is NSNull {
-            return ""
-        }
-        if let str = value as? String {
-            return str
-        }
-        if let num = value as? NSNumber {
-            if isJSONBool(num) {
-                return num.boolValue ? "true" : "false"
-            }
-            return num.stringValue
-        }
-        return serializeValue(value)
+        return getString(value)
     }
 
     /// Length of the array or object at `dotPath` (empty `path` inspects root), or `0` when absent/scalar.
@@ -114,13 +177,7 @@ public enum FaberAppleJSON {
         guard case .found(let value) = resolve(json: json, path: path) else {
             return 0
         }
-        if let array = value as? [Any] {
-            return array.count
-        }
-        if let dict = value as? [String: Any] {
-            return dict.count
-        }
-        return 0
+        return containerLength(value)
     }
 
     /// Re-serialized JSON subtree at `dotPath` (empty `path` inspects root), or `""` when missing.
@@ -129,6 +186,30 @@ public enum FaberAppleJSON {
             return ""
         }
         return serializeValue(value)
+    }
+
+    /// Execute an ordered batch of dot-path reads against a single parse of `json`.
+    ///
+    /// Returns one string per query in exact input order, preserving duplicates and matching
+    /// legacy single-read UTF-8 outputs byte-for-byte:
+    /// - `has`: `"true"` or `"false"`
+    /// - `get`: extracted scalar/subtree string, or `""` for missing/`null`
+    /// - `len`: decimal element/key count, or `"0"` for missing/scalar
+    /// - `raw`: re-serialized JSON subtree (`"null"` for JSON null), or `""` for missing
+    ///
+    /// An empty `queries` array returns `[]` without parsing `json`. Invalid JSON yields
+    /// per-item miss defaults for every query. No document state is retained across calls.
+    public static func batch(json: String, queries: [Query]) -> [String] {
+        if queries.isEmpty {
+            return []
+        }
+        let root = parse(json)
+        var results: [String] = []
+        results.reserveCapacity(queries.count)
+        for query in queries {
+            results.append(evaluateString(root: root, op: query.op, path: query.path))
+        }
+        return results
     }
 
     /// Encode `text` as a properly escaped RFC 8259 JSON string literal including surrounding quotes.

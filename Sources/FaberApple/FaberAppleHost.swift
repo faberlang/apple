@@ -330,6 +330,31 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleJSON.quote(text)
     }
 
+    open func apple_json_batch(_ args: [String]) throws -> [String] {
+        guard let json = args.first, (args.count - 1) % 2 == 0 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:json/batch expects [jsonStr, op, dotPath, ...]"
+            )
+        }
+        var queries: [FaberAppleJSON.Query] = []
+        queries.reserveCapacity((args.count - 1) / 2)
+        var i = 1
+        while i < args.count {
+            let opRaw = args[i]
+            let path = args[i + 1]
+            i += 2
+            guard let op = FaberAppleJSON.QueryOp(rawValue: opRaw) else {
+                throw FaberSermoFault(
+                    kind: "invalid_argument",
+                    message: "apple:json/batch received unknown op '\(opRaw)' (expected has, get, len, or raw)"
+                )
+            }
+            queries.append(FaberAppleJSON.Query(op: op, path: path))
+        }
+        return FaberAppleJSON.batch(json: json, queries: queries)
+    }
+
     // MARK: - apple:http/*
 
     open func apple_http_request(_ args: [String]) throws -> Bool {
@@ -996,6 +1021,9 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:json/quote":
             let text: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_json_quote(text)
+        case "apple:json/batch":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_json_batch(args)
         case "apple:http/request":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_http_request(args)

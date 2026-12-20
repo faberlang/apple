@@ -10,11 +10,12 @@ usage() {
     cat <<'EOF'
 Usage: ./scripta/bench-json [options]
 
-Opt-in optimized benchmark comparing baseline FaberAppleJSON, a byte-exact
-Data-keyed bounded-byte-budget LRU cache prototype, and a parse-once batch
-prototype using isolated Swift fixtures compiled in release mode (-O).
+Opt-in optimized benchmark comparing baseline FaberAppleJSON single reads,
+a benchmark-only byte-exact Data-keyed LRU cache reference prototype (not
+shipped), and the shipped production FaberAppleJSON.batch / apple:json/batch
+implementation in release mode (-O).
 
-Does not modify production behavior and is not run by ./scripta/check.
+Not run by ./scripta/check.
 
 Options:
   --iterations <N>           Timed iterations per workload (default: 120)
