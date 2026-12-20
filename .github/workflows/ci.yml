@@ -183,6 +183,21 @@ jobs:
             --artifacts-dir "$CI_ARTIFACTS_DIR/hello-ios-smoke" \
             2>&1 | tee "$CI_ARTIFACTS_DIR/smoke-hello-ios-simulator.log"
 
+      - name: Verify second generated iOS app outside Apple checkout
+        timeout-minutes: 15
+        env:
+          SIM_ID: ${{ steps.select-sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          ./scripta/verify-external-ios-app \
+            --udid "$SIM_ID" \
+            --cmd-timeout 180 \
+            --boot-timeout 240 \
+            --build-timeout 600 \
+            --phase-timeout 60 \
+            --artifacts-dir "$CI_ARTIFACTS_DIR/external-ios-app" \
+            2>&1 | tee "$CI_ARTIFACTS_DIR/verify-external-ios-app.log"
+
       - name: Capture Simulator failure diagnostics
         if: failure()
         env:

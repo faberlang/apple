@@ -1,0 +1,1525 @@
+#!/usr/bin/env python3
+"""Verify a second generated iOS app completely outside the faberlang/apple checkout.
+
+Creates an unrelated temporary workspace outside this repository, generates an app
+with a distinct display name, route namespace, and bundle ID, resolves FaberRuntime
+and FaberApple from an explicit SwiftPM dependency (either an isolated snapshot clone
+of a candidate git revision or a remote --apple-url), audits the generated tree for
+cleanliness and zero implicit paths back to the reference checkout, and executes:
+
+  1. Co-located Faber check and tests (`faber check --package`, `faber test --forbid-only`)
+     on the untouched scaffolded app from outside the source checkout.
+  2. Fresh Swift library emission, XcodeGen generation, unsigned Simulator build,
+     install, launch, installed bundle ID verification, and real Faber-backed state +
+     lifecycle + UI-invalidation verification.
+  3. A Faber-only edit (`src/main.fab`) with updated co-located tests, rebuild via the
+     generated app's own `./scripta/build` with zero manual Xcode project or Swift
+     changes, reinstall, relaunch, and verification of the updated Faber behavior.
+
+Diagnostics (step logs, generated specs/sources, runtime reports, screenshots, and
+summary JSON) are always written to --artifacts-dir and preserved on failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCAFFOLD_SCRIPT = REPO_ROOT / "scripta" / "scaffold-ios-app"
+SELECTOR_SCRIPT = REPO_ROOT / "scripta" / "select-ios-simulator"
+
+DEFAULT_NAME = "Orbit Counter"
+DEFAULT_ROUTE_NAMESPACE = "@acme/orbit-counter"
+DEFAULT_BUNDLE_ID = "com.acme.orbit-counter.verify"
+DEFAULT_MIN_IOS = "18.0"
+VERIFY_SUBDIR = "faber-verify"
+
+FORBIDDEN_IDENTITY_SUBSTRINGS = (
+    "hello-ios",
+    "helloios",
+    "org.faberlang.hello-ios",
+    "@faberlang/hello-ios",
+    "fieldpulse",
+)
+FORBIDDEN_SIGNING_KEYS = (
+    "CODE_SIGN_STYLE",
+    "DEVELOPMENT_TEAM",
+    "CODE_SIGN_IDENTITY",
+    "PROVISIONING_PROFILE_SPECIFIER",
+)
+EXCLUDED_AUDIT_DIRS = frozenset({"DerivedData", "build", ".git", ".build"})
+
+TEST_SUMMARY_RE = re.compile(
+    r"test result:\s*ok\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+blocked;\s*(\d+)\s+skipped"
+)
+LAUNCH_PID_RE = re.compile(r"^([^:\s]+):\s*(\d+)\s*$")
+
+ROUND1_INCREMENT_LINE = "return AppState { count ← state.count + 1, phase ← state.phase, last_error ← state.last_error }"
+ROUND2_INCREMENT_LINE = "return AppState { count ← state.count + 7, phase ← state.phase, last_error ← state.last_error }"
+ROUND1_NOTIFY_LINE = 'let apple.CallVoid notified ← apple.notify_ui("count")'
+ROUND2_NOTIFY_LINE = 'let apple.CallVoid notified ← apple.notify_ui("count-v2")'
+
+ROUND1_TEST_SNIPPET = """        assert twice.count ≡ 2
+        assert twice.phase ≡ PHASE_ACTIVE"""
+ROUND2_TEST_SNIPPET = """        assert twice.count ≡ 14
+        assert twice.phase ≡ PHASE_ACTIVE"""
+
+ROUND1_NOTIFY_TEST_SNIPPET = """        let AppState updated ← increment_and_notify(initial_state())
+        assert updated.count ≡ 1"""
+ROUND2_NOTIFY_TEST_SNIPPET = """        let AppState updated ← increment_and_notify(initial_state())
+        assert updated.count ≡ 7"""
+
+VERIFY_PROBE_TEMPLATE = """import Foundation
+import FaberApple
+
+@MainActor
+private final class VerifyTopicCollector {
+    private(set) var topics: [String] = []
+
+    func record(_ topic: String) {
+        topics.append(topic)
+    }
+}
+
+@MainActor
+enum VerifyProbe {
+    private static var started = false
+    private static let collector = VerifyTopicCollector()
+    private static var observerToken: UUID?
+
+    static func attach(store: {swift_name}Store) {
+        guard !started else { return }
+        started = true
+
+        let env = ProcessInfo.processInfo.environment
+        guard let subdir = env["FABER_VERIFY_SUBDIR"], !subdir.isEmpty,
+              let runID = env["FABER_VERIFY_RUN_ID"], !runID.isEmpty
+        else {
+            return
+        }
+
+        // Register before store.prepare() and scenePhase delivery so the initial
+        // Host -> Faber lifecycle invalidation ("phase") is always observed.
+        if observerToken == nil {
+            observerToken = FaberAppleEvents.addUIInvalidationObserver { topic in
+                collector.record(topic)
+            }
+        }
+
+        let outDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent(subdir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let reportURL = outDir.appendingPathComponent("report.json")
+
+        Task { @MainActor in
+            let activeDeadline = Date().addingTimeInterval(30.0)
+            while Date() < activeDeadline {
+                if store.phase == PHASE_ACTIVE
+                    && store.phaseDeliveryCount >= 1
+                    && store.isLifecycleSubscribed
+                    && collector.topics.contains("phase")
+                {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+
+            // Trigger a real Faber-backed state mutation + apple:app/notify_ui call.
+            store.increment()
+
+            let notifyDeadline = Date().addingTimeInterval(10.0)
+            while Date() < notifyDeadline {
+                if collector.topics.contains(where: { $0.hasPrefix("count") }) {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+
+            let topics = collector.topics
+            if let token = observerToken {
+                FaberAppleEvents.removeUIInvalidationObserver(token)
+                observerToken = nil
+            }
+
+            let payload: [String: Any] = [
+                "done": true,
+                "pid": Int(ProcessInfo.processInfo.processIdentifier),
+                "launchNonce": runID,
+                "bundleId": Bundle.main.bundleIdentifier ?? "",
+                "faberBundleId": APP_BUNDLE_ID,
+                "phase": store.phase,
+                "phaseDeliveryCount": store.phaseDeliveryCount,
+                "isLifecycleSubscribed": store.isLifecycleSubscribed,
+                "count": store.count,
+                "lastError": store.lastError,
+                "invalidationCount": store.invalidationCount,
+                "lastInvalidationTopic": store.lastInvalidationTopic,
+                "observedTopics": topics,
+            ]
+            if let data = try? JSONSerialization.data(
+                withJSONObject: payload,
+                options: [.prettyPrinted, .sortedKeys]
+            ) {
+                try? data.write(to: reportURL, options: .atomic)
+            }
+            FaberAppleOS.log(
+                "verify-external run=\\(runID) count=\\(store.count) phase=\\(store.phase) topics=\\(topics.joined(separator: ","))",
+                subsystem: APP_BUNDLE_ID,
+                category: "verify"
+            )
+        }
+    }
+}
+"""
+
+
+class VerifyError(RuntimeError):
+    """Expected verification, isolation, or orchestration failure."""
+
+
+@dataclass
+class PhaseRecord:
+    name: str
+    status: str
+    started_at: str
+    duration_sec: float
+    details: Dict[str, Any]
+    error: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        record: Dict[str, Any] = {
+            "name": self.name,
+            "status": self.status,
+            "started_at": self.started_at,
+            "duration_sec": round(self.duration_sec, 3),
+            "details": self.details,
+        }
+        if self.error:
+            record["error"] = self.error
+        return record
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def parse_positive_timeout(raw: str, flag: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {flag} value {raw!r}: expected positive number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"invalid {flag} value {raw!r}: expected positive finite number of seconds")
+    return value
+
+
+def is_within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def ensure_outside_checkout(path: Path, repo_root: Path, *, label: str) -> None:
+    if is_within(path, repo_root):
+        raise VerifyError(
+            f"{label} ({path.resolve()}) must live outside the reference checkout ({repo_root.resolve()})"
+        )
+
+
+def validate_distinct_identity(route_namespace: str, bundle_id: str) -> None:
+    ns_lower = route_namespace.lower()
+    bid_lower = bundle_id.lower()
+    if "hello-ios" in ns_lower or ns_lower == "@faberlang/apple":
+        raise VerifyError(
+            f"invalid --route-namespace {route_namespace!r}: must be distinct from hello-ios and @faberlang/apple"
+        )
+    if "hello-ios" in bid_lower or "helloios" in bid_lower:
+        raise VerifyError(
+            f"invalid --bundle-id {bundle_id!r}: must be distinct from hello-ios"
+        )
+
+
+def parse_faber_test_summary(output: str) -> Dict[str, int]:
+    matches = list(TEST_SUMMARY_RE.finditer(output))
+    if not matches:
+        raise VerifyError(
+            "could not find `test result: ok. ...` summary line in `faber test --forbid-only` output"
+        )
+    match = matches[-1]
+    passed, failed, blocked, skipped = (int(match.group(i)) for i in range(1, 5))
+    if passed <= 0:
+        raise VerifyError(f"expected nonzero passing Faber tests, got {passed}")
+    if failed or blocked or skipped:
+        raise VerifyError(
+            f"Faber tests must have zero failures/blocked/skipped: "
+            f"passed={passed} failed={failed} blocked={blocked} skipped={skipped}"
+        )
+    return {"passed": passed, "failed": failed, "blocked": blocked, "skipped": skipped}
+
+
+def collect_host_library_filenames(repo_root: Path) -> set[str]:
+    names: set[str] = {"Package.swift"}
+    for sub in ("Sources/FaberApple", "Sources/FaberRuntime"):
+        base = repo_root / sub
+        if base.is_dir():
+            for entry in base.rglob("*.swift"):
+                names.add(entry.name)
+    return names
+
+
+def audit_generated_tree(
+    app_dir: Path,
+    repo_root: Path,
+    *,
+    expect_generated_swift: bool,
+    host_library_names: set[str],
+    expected_bundle_id: str,
+    expected_route_namespace: str,
+    expected_dep_marker: str,
+) -> Dict[str, Any]:
+    """Audit a generated app tree for isolation, cleanliness, and zero leftovers."""
+    findings: List[str] = []
+    repo_markers = sorted({str(repo_root), str(repo_root.resolve())})
+    scanned_files = 0
+
+    for root, dirnames, filenames in os.walk(app_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in EXCLUDED_AUDIT_DIRS)
+        root_path = Path(root)
+        for filename in sorted(filenames):
+            file_path = root_path / filename
+            rel = file_path.relative_to(app_dir).as_posix()
+            if not file_path.is_file() or file_path.is_symlink():
+                if file_path.is_symlink():
+                    target = os.readlink(file_path)
+                    for marker in repo_markers:
+                        if marker in target:
+                            findings.append(f"{rel}: symlink points into reference checkout: {target}")
+                continue
+
+            if not expect_generated_swift and re.fullmatch(r"Generated.*\.swift", filename):
+                findings.append(f"{rel}: unexpected pre-existing generated Swift file before emit")
+
+            if filename in host_library_names:
+                findings.append(f"{rel}: unexpected copied host library file")
+
+            if filename.endswith((".png", ".jpg", ".jpeg", ".gif", ".ico", ".zip", ".tar", ".gz")):
+                continue
+
+            raw = file_path.read_bytes()
+            text = raw.decode("utf-8", errors="ignore")
+            scanned_files += 1
+
+            for marker in repo_markers:
+                if marker in text:
+                    findings.append(f"{rel}: contains reference checkout path {marker!r}")
+
+            if "file://" in text:
+                findings.append(f"{rel}: contains forbidden file:// URL reference")
+
+            lower = text.lower()
+            for forbidden in FORBIDDEN_IDENTITY_SUBSTRINGS:
+                if forbidden in lower:
+                    findings.append(f"{rel}: contains forbidden leftover identity token {forbidden!r}")
+
+    project_yml = app_dir / "host" / "project.yml"
+    if not project_yml.is_file():
+        findings.append("host/project.yml: missing")
+    else:
+        spec = project_yml.read_text(encoding="utf-8")
+        if "product: FaberRuntime" not in spec:
+            findings.append("host/project.yml: missing product: FaberRuntime dependency")
+        if "product: FaberApple" not in spec:
+            findings.append("host/project.yml: missing product: FaberApple dependency")
+        if expected_bundle_id not in spec:
+            findings.append(f"host/project.yml: missing expected bundle ID {expected_bundle_id!r}")
+        if expected_dep_marker not in spec:
+            findings.append(f"host/project.yml: missing expected Apple dependency {expected_dep_marker!r}")
+        for key in FORBIDDEN_SIGNING_KEYS:
+            if key in spec:
+                findings.append(f"host/project.yml: contains forbidden signing default {key!r}")
+
+    faber_toml = app_dir / "faber.toml"
+    if not faber_toml.is_file():
+        findings.append("faber.toml: missing")
+    else:
+        toml_text = faber_toml.read_text(encoding="utf-8")
+        if expected_route_namespace not in toml_text:
+            findings.append(f"faber.toml: missing expected route namespace {expected_route_namespace!r}")
+
+    if findings:
+        raise VerifyError("generated app isolation audit failed:\n  - " + "\n  - ".join(findings))
+
+    return {
+        "scanned_files": scanned_files,
+        "expect_generated_swift": expect_generated_swift,
+        "project_yml_sha256": sha256_file(project_yml),
+    }
+
+
+def snapshot_protected_files(app_dir: Path, swift_name: str) -> Dict[str, str]:
+    """Snapshot SHA-256 digests for all project and non-generated host/source files."""
+    files = [
+        "faber.toml",
+        "host/project.yml",
+        f"host/{swift_name}App.swift",
+        f"host/{swift_name}Store.swift",
+        "scripta/build",
+        "src/apple.fab",
+    ]
+    probe = app_dir / "host" / "VerifyProbe.swift"
+    if probe.is_file():
+        files.append("host/VerifyProbe.swift")
+    return {rel: sha256_file(app_dir / rel) for rel in sorted(files)}
+
+
+def assert_snapshots_equal(before: Dict[str, str], after: Dict[str, str], *, label: str) -> None:
+    changed = [
+        f"{rel} ({before.get(rel, '<missing>')[:12]} -> {after.get(rel, '<missing>')[:12]})"
+        for rel in sorted(set(before) | set(after))
+        if before.get(rel) != after.get(rel)
+    ]
+    if changed:
+        raise VerifyError(f"{label}: unexpected file modifications: " + ", ".join(changed))
+
+
+def attach_verify_probe(app_dir: Path, swift_name: str) -> Dict[str, Any]:
+    """Attach the minimal env-gated VerifyProbe without touching project.yml or Store.swift."""
+    app_swift = app_dir / "host" / f"{swift_name}App.swift"
+    if not app_swift.is_file():
+        raise VerifyError(f"generated App.swift not found: {app_swift}")
+
+    original = app_swift.read_text(encoding="utf-8")
+    target = "    init() {\n        store.prepare()\n    }"
+    replacement = (
+        "    init() {\n"
+        "        VerifyProbe.attach(store: store)\n"
+        "        store.prepare()\n"
+        "    }"
+    )
+    if original.count(target) != 1:
+        raise VerifyError(f"could not locate unique `init()` hook point in {app_swift}")
+
+    probe_path = app_dir / "host" / "VerifyProbe.swift"
+    probe_content = VERIFY_PROBE_TEMPLATE.replace("{swift_name}", swift_name)
+    with open(probe_path, "x", encoding="utf-8", newline="\n") as fh:
+        fh.write(probe_content)
+
+    app_swift.write_text(original.replace(target, replacement, 1), encoding="utf-8")
+    return {
+        "probe_file": "host/VerifyProbe.swift",
+        "hooked_file": f"host/{swift_name}App.swift",
+    }
+
+
+def apply_faber_round2_edit(main_fab: Path) -> Dict[str, str]:
+    """Edit only src/main.fab to change increment (+1 -> +7) and notify topic (count -> count-v2)."""
+    original = main_fab.read_text(encoding="utf-8")
+    replacements = (
+        (ROUND1_INCREMENT_LINE, ROUND2_INCREMENT_LINE, "increment step"),
+        (ROUND1_NOTIFY_LINE, ROUND2_NOTIFY_LINE, "notify_ui topic"),
+        (ROUND1_TEST_SNIPPET, ROUND2_TEST_SNIPPET, "increment test assertion"),
+        (ROUND1_NOTIFY_TEST_SNIPPET, ROUND2_NOTIFY_TEST_SNIPPET, "notify test assertion"),
+    )
+    updated = original
+    for old, new, label in replacements:
+        count = updated.count(old)
+        if count != 1:
+            raise VerifyError(
+                f"expected exactly 1 occurrence of {label} in {main_fab}, found {count}"
+            )
+        updated = updated.replace(old, new, 1)
+
+    sha_before = hashlib.sha256(original.encode("utf-8")).hexdigest()
+    main_fab.write_text(updated, encoding="utf-8")
+    sha_after = sha256_file(main_fab)
+    return {"sha256_before": sha_before, "sha256_after": sha_after}
+
+
+def verify_round_report(
+    report: Dict[str, Any],
+    *,
+    expected_pid: int,
+    expected_nonce: str,
+    expected_bundle_id: str,
+    expected_count: int,
+    expected_topic: str,
+    forbidden_topic: Optional[str] = None,
+    label: str,
+) -> None:
+    if report.get("done") is not True:
+        raise VerifyError(f"{label}: report.done is not true")
+    if report.get("pid") != expected_pid:
+        raise VerifyError(f"{label}: report pid {report.get('pid')!r} != launched pid {expected_pid}")
+    if report.get("launchNonce") != expected_nonce:
+        raise VerifyError(f"{label}: report launchNonce {report.get('launchNonce')!r} != {expected_nonce!r}")
+    if report.get("bundleId") != expected_bundle_id:
+        raise VerifyError(f"{label}: app Bundle.main.bundleIdentifier {report.get('bundleId')!r} != {expected_bundle_id!r}")
+    if report.get("faberBundleId") != expected_bundle_id:
+        raise VerifyError(f"{label}: Faber APP_BUNDLE_ID {report.get('faberBundleId')!r} != {expected_bundle_id!r}")
+    if report.get("phase") != "active":
+        raise VerifyError(f"{label}: expected phase='active', got {report.get('phase')!r}")
+    if report.get("phaseDeliveryCount", 0) < 1:
+        raise VerifyError(f"{label}: expected phaseDeliveryCount >= 1, got {report.get('phaseDeliveryCount')!r}")
+    if report.get("isLifecycleSubscribed") is not True:
+        raise VerifyError(f"{label}: expected isLifecycleSubscribed=true, got {report.get('isLifecycleSubscribed')!r}")
+    if report.get("count") != expected_count:
+        raise VerifyError(f"{label}: expected Faber count={expected_count}, got {report.get('count')!r}")
+    if report.get("lastError") != "":
+        raise VerifyError(f"{label}: expected empty lastError, got {report.get('lastError')!r}")
+    if report.get("invalidationCount", 0) < 1:
+        raise VerifyError(f"{label}: expected invalidationCount >= 1, got {report.get('invalidationCount')!r}")
+    topics = report.get("observedTopics")
+    if not isinstance(topics, list):
+        raise VerifyError(f"{label}: expected observedTopics list, got {topics!r}")
+    if "phase" not in topics:
+        raise VerifyError(f"{label}: expected lifecycle callback topic 'phase' in {topics!r}")
+    if expected_topic not in topics:
+        raise VerifyError(f"{label}: expected Faber notify_ui topic {expected_topic!r} in {topics!r}")
+    if forbidden_topic is not None and forbidden_topic in topics:
+        raise VerifyError(f"{label}: unexpected stale topic {forbidden_topic!r} in {topics!r}")
+
+
+def verify_isolated_clone_has_no_source_refs(clone_dir: Path, repo_root: Path) -> None:
+    alternates = clone_dir / ".git" / "objects" / "info" / "alternates"
+    if alternates.exists():
+        raise VerifyError(f"isolated package clone unexpectedly has git alternates: {alternates}")
+    git_config = clone_dir / ".git" / "config"
+    if git_config.is_file():
+        cfg = git_config.read_text(encoding="utf-8", errors="ignore")
+        for marker in (str(repo_root), str(repo_root.resolve())):
+            if marker in cfg:
+                raise VerifyError(f"isolated package clone git config references source checkout: {marker}")
+        if "[remote " in cfg:
+            raise VerifyError("isolated package clone unexpectedly retains a git remote")
+
+
+def run_bounded(
+    cmd: List[str],
+    *,
+    timeout: float,
+    cwd: Path,
+    env: Optional[Dict[str, str]] = None,
+    log_path: Optional[Path] = None,
+    label: str = "",
+) -> subprocess.CompletedProcess[str]:
+    desc = label or " ".join(shlex.quote(part) for part in cmd)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout_t, stderr_t = proc.communicate()
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(
+                f"CMD: {desc}\nCWD: {cwd}\nTIMEOUT: {timeout:g}s\n\n"
+                f"--- STDOUT ---\n{stdout_t or ''}\n--- STDERR ---\n{stderr_t or ''}\n",
+                encoding="utf-8",
+            )
+        raise VerifyError(f"timed out after {timeout:g}s waiting for {desc}") from exc
+
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout or "", stderr or "")
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            f"CMD: {desc}\nCWD: {cwd}\nEXIT: {result.returncode}\n\n"
+            f"--- STDOUT ---\n{result.stdout}\n--- STDERR ---\n{result.stderr}\n",
+            encoding="utf-8",
+        )
+    return result
+
+
+def format_cmd_failure(cmd: List[str], proc: subprocess.CompletedProcess[str]) -> str:
+    combined = f"{proc.stdout}\n{proc.stderr}".strip()
+    tail = "\n".join(combined.splitlines()[-30:])
+    suffix = f":\n{tail}" if tail else ""
+    return f"`{' '.join(cmd)}` failed with exit code {proc.returncode}{suffix}"
+
+
+def is_not_running_terminate_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{proc.stdout}\n{proc.stderr}".lower()
+    return proc.returncode == 3 or any(
+        marker in combined
+        for marker in ("found nothing to terminate", "no such process", "application is not running", "not running")
+    )
+
+
+def resolve_faber_bin() -> str:
+    env_faber = os.environ.get("FABER")
+    if env_faber:
+        candidate = Path(env_faber)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        raise VerifyError(f"FABER override is not executable: {env_faber}")
+    found = shutil.which("faber")
+    if found:
+        return found
+    raise VerifyError("faber CLI not found (set FABER or add faber to PATH)")
+
+
+class VerifyLogger:
+    def __init__(self, log_path: Path) -> None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = log_path.open("a", encoding="utf-8")
+
+    def log(self, message: str) -> None:
+        line = f"[{utc_now_iso()}] {message}"
+        print(line, file=sys.stderr, flush=True)
+        self._handle.write(line + "\n")
+        self._handle.flush()
+
+    def close(self) -> None:
+        self._handle.close()
+
+
+class ExternalAppVerifier:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.run_id = uuid.uuid4().hex[:12]
+
+        self.explicit_artifacts = args.artifacts_dir is not None
+        if args.artifacts_dir is not None:
+            self.artifacts_dir = Path(args.artifacts_dir).resolve()
+        else:
+            self.artifacts_dir = Path(tempfile.mkdtemp(prefix="faber-external-ios-artifacts-")).resolve()
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+        self.workdir = Path(tempfile.mkdtemp(prefix="faber-external-ios-work-")).resolve()
+        ensure_outside_checkout(self.workdir, REPO_ROOT, label="temporary workdir")
+
+        self.deps_dir = self.workdir / "deps"
+        self.apple_clone_dir = self.deps_dir / "apple"
+        self.apps_dir = self.workdir / "apps"
+        self.apps_dir.mkdir(parents=True, exist_ok=True)
+        self.app_dir = self.apps_dir / args.name
+        self.derived_data = self.workdir / "DerivedData"
+
+        self.logger = VerifyLogger(self.artifacts_dir / "run.log")
+        self.phases: List[PhaseRecord] = []
+
+        self.swift_name: str = ""
+        self.package_name: str = ""
+        self.device: Dict[str, Any] = {}
+        self.udid: str = ""
+        self.candidate_sha: Optional[str] = None
+        self.dep_marker: str = ""
+        self.protected_baseline: Dict[str, str] = {}
+        self.gen_sha_round1: str = ""
+        self.gen_sha_round2: str = ""
+        self.round1_pid: int = 0
+        self.round2_pid: int = 0
+        self.faber_bin: str = ""
+        self.host_library_names = collect_host_library_filenames(REPO_ROOT)
+
+    def close(self) -> None:
+        self.logger.close()
+
+    def run_phase(self, name: str, fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+        started_at = utc_now_iso()
+        t0 = time.monotonic()
+        self.logger.log(f"==> Phase {name}")
+        try:
+            details = fn()
+        except Exception as exc:
+            duration = time.monotonic() - t0
+            self.phases.append(
+                PhaseRecord(
+                    name=name,
+                    status="failed",
+                    started_at=started_at,
+                    duration_sec=duration,
+                    details={},
+                    error=str(exc),
+                )
+            )
+            self.logger.log(f"FAIL Phase {name} ({duration:.2f}s): {exc}")
+            raise
+        duration = time.monotonic() - t0
+        self.phases.append(
+            PhaseRecord(
+                name=name,
+                status="passed",
+                started_at=started_at,
+                duration_sec=duration,
+                details=details,
+            )
+        )
+        self.logger.log(f"PASS Phase {name} ({duration:.2f}s)")
+        return details
+
+    def read_installed_bundle_id(self) -> Tuple[Path, str]:
+        cmd = ["xcrun", "simctl", "get_app_container", self.udid, self.args.bundle_id, "app"]
+        proc = run_bounded(
+            cmd,
+            timeout=self.args.cmd_timeout,
+            cwd=self.workdir,
+            log_path=self.artifacts_dir / "logs" / "get-app-container-app.log",
+            label="simctl get_app_container app",
+        )
+        if proc.returncode != 0:
+            raise VerifyError(format_cmd_failure(cmd, proc))
+        app_container = Path(proc.stdout.strip())
+        info_plist = app_container / "Info.plist"
+        if not info_plist.is_file():
+            raise VerifyError(f"installed app Info.plist not found: {info_plist}")
+        with info_plist.open("rb") as fh:
+            info = plistlib.load(fh)
+        installed_id = str(info.get("CFBundleIdentifier") or "").strip()
+        if installed_id != self.args.bundle_id:
+            raise VerifyError(
+                f"installed CFBundleIdentifier {installed_id!r} != expected {self.args.bundle_id!r}"
+            )
+        return app_container, installed_id
+
+    def get_data_container(self) -> Path:
+        cmd = ["xcrun", "simctl", "get_app_container", self.udid, self.args.bundle_id, "data"]
+        proc = run_bounded(
+            cmd,
+            timeout=self.args.cmd_timeout,
+            cwd=self.workdir,
+            log_path=self.artifacts_dir / "logs" / "get-app-container-data.log",
+            label="simctl get_app_container data",
+        )
+        if proc.returncode != 0:
+            raise VerifyError(format_cmd_failure(cmd, proc))
+        raw = proc.stdout.strip()
+        if not raw:
+            raise VerifyError("simctl get_app_container data returned empty path")
+        return Path(raw)
+
+    def terminate_app(self, *, ignore_not_running: bool = False) -> None:
+        cmd = ["xcrun", "simctl", "terminate", self.udid, self.args.bundle_id]
+        proc = run_bounded(
+            cmd,
+            timeout=self.args.cmd_timeout,
+            cwd=self.workdir,
+            label="simctl terminate",
+        )
+        if proc.returncode != 0 and not (ignore_not_running and is_not_running_terminate_error(proc)):
+            raise VerifyError(format_cmd_failure(cmd, proc))
+
+    def launch_and_wait_report(self, *, round_label: str, nonce: str) -> Tuple[int, Dict[str, Any]]:
+        data_container = self.get_data_container()
+        verify_dir = data_container / "tmp" / VERIFY_SUBDIR
+        if verify_dir.exists():
+            shutil.rmtree(verify_dir, ignore_errors=False)
+        verify_dir.mkdir(parents=True, exist_ok=True)
+        report_path = verify_dir / "report.json"
+
+        env = os.environ.copy()
+        env["SIMCTL_CHILD_FABER_VERIFY_SUBDIR"] = VERIFY_SUBDIR
+        env["SIMCTL_CHILD_FABER_VERIFY_RUN_ID"] = nonce
+
+        cmd = ["xcrun", "simctl", "launch", self.udid, self.args.bundle_id]
+        proc = run_bounded(
+            cmd,
+            timeout=self.args.cmd_timeout,
+            cwd=self.workdir,
+            env=env,
+            log_path=self.artifacts_dir / "logs" / f"{round_label}-launch.log",
+            label=f"simctl launch ({round_label})",
+        )
+        if proc.returncode != 0:
+            raise VerifyError(format_cmd_failure(cmd, proc))
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise VerifyError(f"simctl launch produced no PID output for {self.args.bundle_id}")
+        match = LAUNCH_PID_RE.match(lines[-1])
+        if not match or match.group(1) != self.args.bundle_id:
+            raise VerifyError(f"unexpected simctl launch output: {lines[-1]!r}")
+        pid = int(match.group(2))
+
+        deadline = time.monotonic() + self.args.phase_timeout
+        last_seen: Optional[Dict[str, Any]] = None
+        while time.monotonic() < deadline:
+            if report_path.is_file():
+                try:
+                    parsed = json.loads(report_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict):
+                        last_seen = parsed
+                        if (
+                            parsed.get("done") is True
+                            and parsed.get("pid") == pid
+                            and parsed.get("launchNonce") == nonce
+                        ):
+                            (self.artifacts_dir / f"report-{round_label}.json").write_text(
+                                json.dumps(parsed, indent=2, sort_keys=True) + "\n",
+                                encoding="utf-8",
+                            )
+                            return pid, parsed
+                except (OSError, json.JSONDecodeError):
+                    pass
+            time.sleep(self.args.poll_interval)
+
+        summary = json.dumps(last_seen, sort_keys=True) if last_seen is not None else "<no report written>"
+        raise VerifyError(
+            f"timed out after {self.args.phase_timeout:g}s waiting for {round_label} Faber report; last: {summary}"
+        )
+
+    def capture_screenshot(self, filename: str) -> None:
+        if not self.udid:
+            return
+        dest = self.artifacts_dir / filename
+        try:
+            proc = run_bounded(
+                ["xcrun", "simctl", "io", self.udid, "screenshot", str(dest)],
+                timeout=min(self.args.cmd_timeout, 20.0),
+                cwd=self.workdir,
+                label=f"simctl screenshot {filename}",
+            )
+            if proc.returncode != 0:
+                (self.artifacts_dir / f"{filename}.error.txt").write_text(
+                    format_cmd_failure(["xcrun", "simctl", "io", self.udid, "screenshot"], proc) + "\n",
+                    encoding="utf-8",
+                )
+        except VerifyError as exc:
+            (self.artifacts_dir / f"{filename}.error.txt").write_text(str(exc) + "\n", encoding="utf-8")
+
+    def capture_failure_diagnostics(self) -> None:
+        try:
+            if self.app_dir.is_dir():
+                for rel in ("faber.toml", "host/project.yml", "host/GeneratedFaber.swift", "src/main.fab"):
+                    src = self.app_dir / rel
+                    if src.is_file():
+                        dest = self.artifacts_dir / "failure-snapshot" / rel
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(src, dest)
+        except OSError:
+            pass
+
+        for name, cmd in (
+            ("simctl-runtimes.txt", ["xcrun", "simctl", "list", "runtimes", "available"]),
+            ("simctl-devices.txt", ["xcrun", "simctl", "list", "devices", "available"]),
+        ):
+            try:
+                proc = run_bounded(cmd, timeout=min(self.args.cmd_timeout, 20.0), cwd=self.workdir, label=name)
+                (self.artifacts_dir / name).write_text(proc.stdout or proc.stderr, encoding="utf-8")
+            except VerifyError as exc:
+                (self.artifacts_dir / name).write_text(f"capture failed: {exc}\n", encoding="utf-8")
+
+        if self.udid:
+            self.capture_screenshot("failure-screenshot.png")
+            predicate = f'subsystem == "{self.args.bundle_id}"'
+            if self.swift_name:
+                predicate = f'process == "{self.swift_name}" OR {predicate}'
+            try:
+                proc = run_bounded(
+                    [
+                        "xcrun",
+                        "simctl",
+                        "spawn",
+                        self.udid,
+                        "log",
+                        "show",
+                        "--last",
+                        "3m",
+                        "--style",
+                        "compact",
+                        "--predicate",
+                        predicate,
+                    ],
+                    timeout=min(self.args.cmd_timeout, 20.0),
+                    cwd=self.workdir,
+                    label="simctl log show",
+                )
+                (self.artifacts_dir / "failure-simulator-logs.txt").write_text(
+                    proc.stdout or proc.stderr, encoding="utf-8"
+                )
+            except VerifyError as exc:
+                (self.artifacts_dir / "failure-simulator-logs.txt").write_text(
+                    f"log capture failed: {exc}\n", encoding="utf-8"
+                )
+
+    def execute(self) -> Dict[str, Any]:
+        self.faber_bin = resolve_faber_bin()
+        self.logger.log(f"External workdir: {self.workdir}")
+        self.logger.log(f"Artifacts dir:    {self.artifacts_dir}")
+        self.logger.log(f"Faber CLI:        {self.faber_bin}")
+
+        # Phase 1: Isolate package dependency
+        def phase_isolate_dependency() -> Dict[str, Any]:
+            if self.args.apple_url is not None:
+                self.dep_marker = f'url: "{self.args.apple_url}"'
+                return {
+                    "mode": "remote-url",
+                    "url": self.args.apple_url,
+                    "branch": self.args.apple_branch,
+                    "revision": self.args.apple_revision,
+                    "from": self.args.apple_from,
+                }
+
+            ref = self.args.source_ref or "HEAD"
+            rev_proc = run_bounded(
+                ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                timeout=self.args.cmd_timeout,
+                cwd=REPO_ROOT,
+                label="git rev-parse candidate",
+            )
+            if rev_proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(["git", "rev-parse", ref], rev_proc))
+            self.candidate_sha = rev_proc.stdout.strip()
+
+            self.apple_clone_dir.mkdir(parents=True, exist_ok=True)
+            archive_tar = self.deps_dir / "apple-candidate.tar"
+            arch_proc = run_bounded(
+                ["git", "archive", "--format=tar", "-o", str(archive_tar), self.candidate_sha],
+                timeout=self.args.cmd_timeout,
+                cwd=REPO_ROOT,
+                label="git archive candidate apple",
+            )
+            if arch_proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(["git", "archive"], arch_proc))
+
+            untar_proc = run_bounded(
+                ["tar", "-xf", str(archive_tar), "-C", str(self.apple_clone_dir)],
+                timeout=self.args.cmd_timeout,
+                cwd=self.workdir,
+                label="extract candidate apple snapshot",
+            )
+            archive_tar.unlink(missing_ok=True)
+            if untar_proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(["tar", "-xf"], untar_proc))
+
+            if not (self.apple_clone_dir / "Package.swift").is_file():
+                raise VerifyError(f"isolated apple snapshot missing Package.swift: {self.apple_clone_dir}")
+
+            for git_cmd in (
+                ["git", "init", "-b", "main"],
+                ["git", "add", "-A"],
+                [
+                    "git",
+                    "-c",
+                    "user.name=Verify External",
+                    "-c",
+                    "user.email=verify@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    f"Isolated candidate snapshot {self.candidate_sha}",
+                ],
+            ):
+                gp = run_bounded(
+                    git_cmd,
+                    timeout=self.args.cmd_timeout,
+                    cwd=self.apple_clone_dir,
+                    label=" ".join(git_cmd[:3]),
+                )
+                if gp.returncode != 0:
+                    raise VerifyError(format_cmd_failure(git_cmd, gp))
+
+            verify_isolated_clone_has_no_source_refs(self.apple_clone_dir, REPO_ROOT)
+            rel_dep = os.path.relpath(self.apple_clone_dir, self.app_dir / "host")
+            self.dep_marker = f'path: "{rel_dep}"'
+            return {
+                "mode": "isolated-snapshot-clone",
+                "candidate_sha": self.candidate_sha,
+                "clone_dir": str(self.apple_clone_dir),
+                "relative_apple_path": rel_dep,
+            }
+
+        self.run_phase("01-isolate-dependency", phase_isolate_dependency)
+
+        # Phase 2: Scaffold outside checkout and audit untouched output
+        def phase_scaffold_and_audit() -> Dict[str, Any]:
+            cmd = [
+                sys.executable,
+                str(SCAFFOLD_SCRIPT),
+                "--out",
+                str(self.app_dir),
+                "--name",
+                self.args.name,
+                "--route-namespace",
+                self.args.route_namespace,
+                "--bundle-id",
+                self.args.bundle_id,
+                "--format",
+                "json",
+            ]
+            if self.args.package is not None:
+                cmd.extend(["--package", self.args.package])
+
+            if self.args.apple_url is not None:
+                cmd.extend(["--apple-url", self.args.apple_url])
+                if self.args.apple_branch is not None:
+                    cmd.extend(["--apple-branch", self.args.apple_branch])
+                if self.args.apple_revision is not None:
+                    cmd.extend(["--apple-revision", self.args.apple_revision])
+                if self.args.apple_from is not None:
+                    cmd.extend(["--apple-from", self.args.apple_from])
+            else:
+                rel_dep = os.path.relpath(self.apple_clone_dir, self.app_dir / "host")
+                cmd.extend(["--apple-path", rel_dep])
+
+            proc = run_bounded(
+                cmd,
+                timeout=self.args.cmd_timeout,
+                cwd=self.apps_dir,
+                log_path=self.artifacts_dir / "logs" / "scaffold.log",
+                label="scaffold-ios-app",
+            )
+            if proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(cmd, proc))
+
+            report = json.loads(proc.stdout)
+            self.swift_name = str(report["swiftName"])
+            self.package_name = str(report["packageName"])
+
+            audit = audit_generated_tree(
+                self.app_dir,
+                REPO_ROOT,
+                expect_generated_swift=False,
+                host_library_names=self.host_library_names,
+                expected_bundle_id=self.args.bundle_id,
+                expected_route_namespace=self.args.route_namespace,
+                expected_dep_marker=self.dep_marker,
+            )
+            shutil.copyfile(self.app_dir / "host" / "project.yml", self.artifacts_dir / "project.yml")
+            shutil.copyfile(self.app_dir / "src" / "main.fab", self.artifacts_dir / "main.round1.fab")
+            return {
+                "app_dir": str(self.app_dir),
+                "swift_name": self.swift_name,
+                "package_name": self.package_name,
+                "route_namespace": self.args.route_namespace,
+                "bundle_id": self.args.bundle_id,
+                "files_generated": len(report["files"]),
+                "audit": audit,
+            }
+
+        self.run_phase("02-scaffold-and-audit", phase_scaffold_and_audit)
+
+        # Phase 3: Untouched generated app co-located Faber check & tests
+        def phase_untouched_faber_checks() -> Dict[str, Any]:
+            check_cmd = [self.faber_bin, "check", "--package", "."]
+            check_proc = run_bounded(
+                check_cmd,
+                timeout=self.args.cmd_timeout,
+                cwd=self.app_dir,
+                log_path=self.artifacts_dir / "logs" / "untouched-faber-check.log",
+                label="faber check --package (untouched)",
+            )
+            if check_proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(check_cmd, check_proc))
+
+            test_cmd = [self.faber_bin, "test", "--forbid-only", "."]
+            test_proc = run_bounded(
+                test_cmd,
+                timeout=self.args.cmd_timeout,
+                cwd=self.app_dir,
+                log_path=self.artifacts_dir / "logs" / "untouched-faber-test.log",
+                label="faber test --forbid-only (untouched)",
+            )
+            if test_proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(test_cmd, test_proc))
+            summary = parse_faber_test_summary(f"{test_proc.stdout}\n{test_proc.stderr}")
+            return {"tests": summary}
+
+        self.run_phase("03-untouched-faber-checks", phase_untouched_faber_checks)
+
+        # Phase 4: Attach env-gated probe (without touching project.yml or Store.swift)
+        def phase_attach_probe() -> Dict[str, Any]:
+            project_before = sha256_file(self.app_dir / "host" / "project.yml")
+            store_before = sha256_file(self.app_dir / "host" / f"{self.swift_name}Store.swift")
+            info = attach_verify_probe(self.app_dir, self.swift_name)
+            if sha256_file(self.app_dir / "host" / "project.yml") != project_before:
+                raise VerifyError("probe attachment unexpectedly modified host/project.yml")
+            if sha256_file(self.app_dir / "host" / f"{self.swift_name}Store.swift") != store_before:
+                raise VerifyError("probe attachment unexpectedly modified Store.swift")
+            self.protected_baseline = snapshot_protected_files(self.app_dir, self.swift_name)
+            return info
+
+        self.run_phase("04-attach-verify-probe", phase_attach_probe)
+
+        # Phase 5: Select and boot iOS 18+ Simulator
+        def phase_select_simulator() -> Dict[str, Any]:
+            cmd = [
+                sys.executable,
+                str(SELECTOR_SCRIPT),
+                "--min-ios",
+                self.args.min_ios,
+                "--simctl-timeout",
+                f"{self.args.simctl_timeout:g}",
+                "--format",
+                "json",
+            ]
+            if self.args.udid is not None:
+                cmd.extend(["--udid", self.args.udid])
+            if self.args.device_family is not None:
+                cmd.extend(["--device-family", self.args.device_family])
+
+            proc = run_bounded(
+                cmd,
+                timeout=self.args.simctl_timeout + 10.0,
+                cwd=self.workdir,
+                log_path=self.artifacts_dir / "logs" / "select-simulator.log",
+                label="select-ios-simulator",
+            )
+            if proc.returncode != 0:
+                raise VerifyError((proc.stderr or proc.stdout).strip() or "simulator selection failed")
+            self.device = json.loads(proc.stdout)
+            self.udid = str(self.device["udid"])
+            state_before = str(self.device.get("state") or "")
+            if state_before != "Booted":
+                boot_cmd = ["xcrun", "simctl", "boot", self.udid]
+                bp = run_bounded(
+                    boot_cmd,
+                    timeout=min(self.args.boot_timeout, self.args.cmd_timeout),
+                    cwd=self.workdir,
+                    label="simctl boot",
+                )
+                if bp.returncode != 0 and "current state: Booted" not in f"{bp.stdout}\n{bp.stderr}":
+                    raise VerifyError(format_cmd_failure(boot_cmd, bp))
+            status_cmd = ["xcrun", "simctl", "bootstatus", self.udid, "-b"]
+            sp = run_bounded(
+                status_cmd,
+                timeout=self.args.boot_timeout,
+                cwd=self.workdir,
+                log_path=self.artifacts_dir / "logs" / "simctl-bootstatus.log",
+                label="simctl bootstatus",
+            )
+            if sp.returncode != 0:
+                raise VerifyError(format_cmd_failure(status_cmd, sp))
+            return {
+                "udid": self.udid,
+                "name": self.device.get("name"),
+                "ios_version": self.device.get("ios_version"),
+                "state_before": state_before,
+            }
+
+        self.run_phase("05-select-and-boot-simulator", phase_select_simulator)
+
+        app_bundle_path = (
+            self.derived_data / "Build" / "Products" / "Debug-iphonesimulator" / f"{self.swift_name}.app"
+        )
+
+        # Phase 6: Round 1 build using generated app's own ./scripta/build
+        def phase_round1_build() -> Dict[str, Any]:
+            env = os.environ.copy()
+            env["FABER"] = self.faber_bin
+            cmd = [
+                str(self.app_dir / "scripta" / "build"),
+                "--target",
+                "simulator",
+                "--configuration",
+                "Debug",
+                "--destination",
+                f"platform=iOS Simulator,id={self.udid}",
+                "--derived-data",
+                str(self.derived_data),
+            ]
+            proc = run_bounded(
+                cmd,
+                timeout=self.args.build_timeout,
+                cwd=self.app_dir,
+                env=env,
+                log_path=self.artifacts_dir / "logs" / "round1-build.log",
+                label="round1 scripta/build",
+            )
+            if proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(cmd, proc))
+
+            test_summary = parse_faber_test_summary(f"{proc.stdout}\n{proc.stderr}")
+            gen_swift = self.app_dir / "host" / "GeneratedFaber.swift"
+            if not gen_swift.is_file():
+                raise VerifyError("round1 build did not produce host/GeneratedFaber.swift")
+            self.gen_sha_round1 = sha256_file(gen_swift)
+            shutil.copyfile(gen_swift, self.artifacts_dir / "GeneratedFaber.round1.swift")
+
+            assert_snapshots_equal(
+                self.protected_baseline,
+                snapshot_protected_files(self.app_dir, self.swift_name),
+                label="round1 build",
+            )
+            audit = audit_generated_tree(
+                self.app_dir,
+                REPO_ROOT,
+                expect_generated_swift=True,
+                host_library_names=self.host_library_names,
+                expected_bundle_id=self.args.bundle_id,
+                expected_route_namespace=self.args.route_namespace,
+                expected_dep_marker=self.dep_marker,
+            )
+
+            pbxproj = self.app_dir / "host" / f"{self.swift_name}.xcodeproj" / "project.pbxproj"
+            pbx_text = pbxproj.read_text(encoding="utf-8")
+            if (
+                "XCLocalSwiftPackageReference" not in pbx_text
+                and "XCRemoteSwiftPackageReference" not in pbx_text
+            ):
+                raise VerifyError("generated project.pbxproj lacks a SwiftPM package reference")
+
+            if not app_bundle_path.is_dir():
+                raise VerifyError(f"built .app bundle missing: {app_bundle_path}")
+            with (app_bundle_path / "Info.plist").open("rb") as fh:
+                info = plistlib.load(fh)
+            built_id = str(info.get("CFBundleIdentifier") or "").strip()
+            if built_id != self.args.bundle_id:
+                raise VerifyError(
+                    f"built CFBundleIdentifier {built_id!r} != expected {self.args.bundle_id!r}"
+                )
+
+            return {
+                "tests": test_summary,
+                "generated_swift_sha256": self.gen_sha_round1,
+                "built_bundle_id": built_id,
+                "audit": audit,
+            }
+
+        self.run_phase("06-round1-build-and-audit", phase_round1_build)
+
+        # Phase 7: Round 1 install, launch, verify installed ID and Faber-backed update
+        def phase_round1_runtime() -> Dict[str, Any]:
+            self.terminate_app(ignore_not_running=True)
+            install_cmd = ["xcrun", "simctl", "install", self.udid, str(app_bundle_path)]
+            ip = run_bounded(
+                install_cmd,
+                timeout=self.args.cmd_timeout,
+                cwd=self.workdir,
+                log_path=self.artifacts_dir / "logs" / "round1-install.log",
+                label="simctl install (round1)",
+            )
+            if ip.returncode != 0:
+                raise VerifyError(format_cmd_failure(install_cmd, ip))
+
+            installed_app, installed_id = self.read_installed_bundle_id()
+            nonce = f"{self.run_id}-r1"
+            pid, report = self.launch_and_wait_report(round_label="round1", nonce=nonce)
+            self.round1_pid = pid
+            verify_round_report(
+                report,
+                expected_pid=pid,
+                expected_nonce=nonce,
+                expected_bundle_id=self.args.bundle_id,
+                expected_count=1,
+                expected_topic="count",
+                label="round1",
+            )
+            self.capture_screenshot("round1-screenshot.png")
+            self.terminate_app(ignore_not_running=True)
+            return {
+                "installed_app_path": str(installed_app),
+                "installed_bundle_id": installed_id,
+                "pid": pid,
+                "count": report["count"],
+                "phase": report["phase"],
+                "observed_topics": report["observedTopics"],
+            }
+
+        self.run_phase("07-round1-install-launch-verify", phase_round1_runtime)
+
+        # Phase 8: Edit ONLY src/main.fab
+        def phase_edit_faber() -> Dict[str, Any]:
+            edit_info = apply_faber_round2_edit(self.app_dir / "src" / "main.fab")
+            shutil.copyfile(self.app_dir / "src" / "main.fab", self.artifacts_dir / "main.round2.fab")
+            assert_snapshots_equal(
+                self.protected_baseline,
+                snapshot_protected_files(self.app_dir, self.swift_name),
+                label="round2 faber edit",
+            )
+            return edit_info
+
+        self.run_phase("08-edit-faber-only", phase_edit_faber)
+
+        # Phase 9: Rebuild via generated app's ./scripta/build without manual project changes
+        def phase_round2_build() -> Dict[str, Any]:
+            env = os.environ.copy()
+            env["FABER"] = self.faber_bin
+            cmd = [
+                str(self.app_dir / "scripta" / "build"),
+                "--target",
+                "simulator",
+                "--configuration",
+                "Debug",
+                "--destination",
+                f"platform=iOS Simulator,id={self.udid}",
+                "--derived-data",
+                str(self.derived_data),
+            ]
+            proc = run_bounded(
+                cmd,
+                timeout=self.args.build_timeout,
+                cwd=self.app_dir,
+                env=env,
+                log_path=self.artifacts_dir / "logs" / "round2-build.log",
+                label="round2 scripta/build",
+            )
+            if proc.returncode != 0:
+                raise VerifyError(format_cmd_failure(cmd, proc))
+
+            test_summary = parse_faber_test_summary(f"{proc.stdout}\n{proc.stderr}")
+            gen_swift = self.app_dir / "host" / "GeneratedFaber.swift"
+            self.gen_sha_round2 = sha256_file(gen_swift)
+            shutil.copyfile(gen_swift, self.artifacts_dir / "GeneratedFaber.round2.swift")
+
+            if self.gen_sha_round2 == self.gen_sha_round1:
+                raise VerifyError(
+                    "host/GeneratedFaber.swift SHA-256 did not change after editing src/main.fab"
+                )
+            assert_snapshots_equal(
+                self.protected_baseline,
+                snapshot_protected_files(self.app_dir, self.swift_name),
+                label="round2 build (zero manual project changes)",
+            )
+            return {
+                "tests": test_summary,
+                "generated_swift_sha256_before": self.gen_sha_round1,
+                "generated_swift_sha256_after": self.gen_sha_round2,
+                "project_yml_unchanged": True,
+            }
+
+        self.run_phase("09-round2-rebuild-no-project-changes", phase_round2_build)
+
+        # Phase 10: Reinstall, relaunch, verify updated Faber behavior
+        def phase_round2_runtime() -> Dict[str, Any]:
+            self.terminate_app(ignore_not_running=True)
+            install_cmd = ["xcrun", "simctl", "install", self.udid, str(app_bundle_path)]
+            ip = run_bounded(
+                install_cmd,
+                timeout=self.args.cmd_timeout,
+                cwd=self.workdir,
+                log_path=self.artifacts_dir / "logs" / "round2-install.log",
+                label="simctl install (round2)",
+            )
+            if ip.returncode != 0:
+                raise VerifyError(format_cmd_failure(install_cmd, ip))
+
+            installed_app, installed_id = self.read_installed_bundle_id()
+            nonce = f"{self.run_id}-r2"
+            pid, report = self.launch_and_wait_report(round_label="round2", nonce=nonce)
+            self.round2_pid = pid
+            verify_round_report(
+                report,
+                expected_pid=pid,
+                expected_nonce=nonce,
+                expected_bundle_id=self.args.bundle_id,
+                expected_count=7,
+                expected_topic="count-v2",
+                forbidden_topic="count",
+                label="round2",
+            )
+            if pid == self.round1_pid:
+                raise VerifyError(f"expected fresh process PID after relaunch, got same PID {pid}")
+            self.capture_screenshot("round2-screenshot.png")
+            self.terminate_app(ignore_not_running=True)
+            return {
+                "installed_app_path": str(installed_app),
+                "installed_bundle_id": installed_id,
+                "pid": pid,
+                "previous_pid": self.round1_pid,
+                "count": report["count"],
+                "phase": report["phase"],
+                "observed_topics": report["observedTopics"],
+            }
+
+        self.run_phase("10-round2-install-launch-verify-update", phase_round2_runtime)
+
+        return {
+            "status": "passed",
+            "run_id": self.run_id,
+            "name": self.args.name,
+            "swift_name": self.swift_name,
+            "package_name": self.package_name,
+            "route_namespace": self.args.route_namespace,
+            "bundle_id": self.args.bundle_id,
+            "dependency_mode": "remote-url" if self.args.apple_url else "isolated-snapshot-clone",
+            "candidate_sha": self.candidate_sha,
+            "simulator": {
+                "udid": self.udid,
+                "name": self.device.get("name"),
+                "ios_version": self.device.get("ios_version"),
+            },
+            "artifacts_dir": str(self.artifacts_dir),
+            "phases": [p.to_dict() for p in self.phases],
+        }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="verify-external-ios-app",
+        description=(
+            "Generate, audit, test, build, install, launch, edit-in-Faber, and re-verify "
+            "a second iOS app completely outside the faberlang/apple checkout."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  # Pre-merge verification against an isolated snapshot clone of HEAD:\n"
+            "  ./scripta/bootstrap-toolchain --exec -- ./scripta/verify-external-ios-app\n\n"
+            "  # Public consumer verification against the remote SwiftPM dependency:\n"
+            "  ./scripta/bootstrap-toolchain --exec -- ./scripta/verify-external-ios-app \\\n"
+            "    --apple-url https://github.com/faberlang/apple.git \\\n"
+            "    --apple-branch main"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--name", default=DEFAULT_NAME, help=f"Display name (default: {DEFAULT_NAME!r})")
+    parser.add_argument(
+        "--route-namespace",
+        default=DEFAULT_ROUTE_NAMESPACE,
+        help=f"Distinct route namespace (default: {DEFAULT_ROUTE_NAMESPACE!r})",
+    )
+    parser.add_argument("--package", default=None, help="Optional Faber package name override")
+    parser.add_argument(
+        "--bundle-id",
+        default=DEFAULT_BUNDLE_ID,
+        help=f"Distinct reverse-DNS bundle ID (default: {DEFAULT_BUNDLE_ID!r})",
+    )
+    parser.add_argument(
+        "--source-ref",
+        default=None,
+        help="Git ref in this checkout to snapshot into the isolated dependency clone (default: HEAD)",
+    )
+    parser.add_argument(
+        "--apple-url",
+        default=None,
+        help="Remote SwiftPM git URL (consumer mode; mutually exclusive with --source-ref)",
+    )
+    parser.add_argument("--apple-branch", default=None, help="Git branch for --apple-url")
+    parser.add_argument("--apple-revision", default=None, help="Git SHA for --apple-url")
+    parser.add_argument("--apple-from", default=None, help="Semantic version minimum for --apple-url")
+    parser.add_argument("--udid", default=None, help="Explicit iOS Simulator UDID")
+    parser.add_argument(
+        "--min-ios",
+        default=DEFAULT_MIN_IOS,
+        help=f"Minimum iOS Simulator runtime version (default: {DEFAULT_MIN_IOS})",
+    )
+    parser.add_argument(
+        "--device-family",
+        choices=("iphone", "ipad", "any"),
+        default=None,
+        help="Preferred Simulator device family",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        default=None,
+        help="Directory to retain diagnostic artifacts (always retained on failure)",
+    )
+    parser.add_argument(
+        "--keep-workdir",
+        action="store_true",
+        help="Keep the external temporary workspace directory even on success",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Summary output format (default: text)",
+    )
+    parser.add_argument("--cmd-timeout", default="180", help="Per-command timeout in seconds")
+    parser.add_argument("--boot-timeout", default="240", help="Simulator boot timeout in seconds")
+    parser.add_argument("--build-timeout", default="600", help="xcodebuild round timeout in seconds")
+    parser.add_argument("--phase-timeout", default="60", help="Runtime report poll timeout in seconds")
+    parser.add_argument("--simctl-timeout", default="30", help="Simulator discovery timeout in seconds")
+    parser.add_argument("--poll-interval", default="0.25", help="Runtime report poll interval in seconds")
+    return parser
+
+
+def main(argv: List[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        args.cmd_timeout = parse_positive_timeout(args.cmd_timeout, "--cmd-timeout")
+        args.boot_timeout = parse_positive_timeout(args.boot_timeout, "--boot-timeout")
+        args.build_timeout = parse_positive_timeout(args.build_timeout, "--build-timeout")
+        args.phase_timeout = parse_positive_timeout(args.phase_timeout, "--phase-timeout")
+        args.simctl_timeout = parse_positive_timeout(args.simctl_timeout, "--simctl-timeout")
+        args.poll_interval = parse_positive_timeout(args.poll_interval, "--poll-interval")
+        validate_distinct_identity(args.route_namespace, args.bundle_id)
+        if args.apple_url is not None and args.source_ref is not None:
+            raise VerifyError("--source-ref cannot be combined with --apple-url")
+        if args.apple_url is None and any(
+            val is not None for val in (args.apple_branch, args.apple_revision, args.apple_from)
+        ):
+            raise VerifyError("--apple-branch/--apple-revision/--apple-from require --apple-url")
+    except (ValueError, VerifyError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 2
+
+    verifier = ExternalAppVerifier(args)
+    failed = False
+    summary: Dict[str, Any]
+    try:
+        summary = verifier.execute()
+    except Exception as exc:
+        failed = True
+        verifier.capture_failure_diagnostics()
+        summary = {
+            "status": "failed",
+            "run_id": verifier.run_id,
+            "error": str(exc),
+            "name": args.name,
+            "route_namespace": args.route_namespace,
+            "bundle_id": args.bundle_id,
+            "artifacts_dir": str(verifier.artifacts_dir),
+            "workdir": str(verifier.workdir),
+            "phases": [p.to_dict() for p in verifier.phases],
+        }
+        sys.stderr.write(f"ERROR: external iOS app verification failed: {exc}\n")
+        sys.stderr.write(f"Diagnostics retained at: {verifier.artifacts_dir}\n")
+    finally:
+        verifier.close()
+
+    (verifier.artifacts_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    if not args.keep_workdir and not failed:
+        shutil.rmtree(verifier.workdir, ignore_errors=True)
+    if not verifier.explicit_artifacts and not failed:
+        shutil.rmtree(verifier.artifacts_dir, ignore_errors=True)
+
+    if args.format == "json":
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    elif not failed:
+        print(
+            f"PASS verify-external-ios-app: {summary['name']} ({summary['bundle_id']}) "
+            f"on {summary['simulator']['name']} ({summary['simulator']['udid']})"
+        )
+        print(f"  Dependency mode: {summary['dependency_mode']}")
+        if summary.get("candidate_sha"):
+            print(f"  Candidate SHA:   {summary['candidate_sha']}")
+        print(f"  Phases passed:   {len(summary['phases'])}")
+        if verifier.explicit_artifacts:
+            print(f"  Artifacts:       {verifier.artifacts_dir}")
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
