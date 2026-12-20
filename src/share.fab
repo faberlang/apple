@@ -1,0 +1,22 @@
++++ toml
+locale = "en"
+
++++ faber
+# iOS share sheet presentation (`apple:ios/share`), implemented by `FaberAppleHost` / `FaberAppleShare`.
+#
+# Args: `[id, scene_id, text, url, callback_route]`
+# Returns `"accepted"` when presented, or `"rejected\n<reason>"` when rejected synchronously.
+# On acceptance, exactly one JSON event is dispatched to `callback_route` on `@MainActor`.
+
+answer 'apple:ios/share' (list<string> args) external → string
+
+@ public
+fn share(
+    string id,
+    string scene_id,
+    string text,
+    string url,
+    string callback_route
+) → string {
+    return call 'apple:ios/share' ([id, scene_id, text, url, callback_route]) ⊥ "rejected\nhost_unavailable"
+}

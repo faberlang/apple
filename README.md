@@ -22,7 +22,8 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/hotkey/*`: global shortcuts via Carbon `RegisterEventHotKey` (`register`, `unregister`, `unregister_all`, `list`) and live `modifier_flags`
   - `apple:macos/accessibility/*` & `apple:macos/windows/*`: Accessibility trust (`is_trusted`, `request_trust`), top-left-normalized `NSScreen` geometry (`screens`), and `AXUIElement` window inspection, focusing, moving, and resizing (`focused`, `list`, `set_frame`, `set_focused_frame`, `focus`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`) under route namespace `@faberlang/apple`.
+  - `apple:ios/share`: iOS-only `UIActivityViewController` share sheet for text and `http`/`https` URLs, anchored strictly to the originating scene (with valid iPad popover anchor) and returning correlated completion events via `FaberAppleEvents`
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 - **`Tests/HostProbeFixture/`**: Reusable Swift 6 CLI probe exercising freshly emitted `FaberHost` bindings and dynamic `FaberAppleHost.dispatch` routing against the real `FaberRuntime` and `FaberApple` products.
 
@@ -182,6 +183,32 @@ struct ScenePresentationAnchorReader: UIViewRepresentable {
 ```
 
 Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 0, height: 0))` inside each scene's root view.
+
+## iOS Share Sheet (`apple:ios/share`)
+
+`apple:ios/share` (canonical `@faberlang/apple:ios/share`, contract in `src/share.fab`, helper `FaberAppleShare`) presents a system `UIActivityViewController` for text and/or `http`/`https` URL content from the originating scene registered via `FaberApplePresentation`. File items and custom activity extensions are intentionally out of scope for this route.
+
+- **Availability:** Supported on **iOS 18+** (compiled with `#if os(iOS)` guards so macOS and other targets remain free of UIKit references). On **macOS**, tvOS, watchOS, and visionOS, inputs are still validated and valid requests synchronously return `"rejected\nunsupported"` with no callback dispatched.
+- **Request arguments (`list<string>` of length 5):** `[id, scene_id, text, url, callback_route]`
+  - `id`: non-empty (trimmed) request identifier correlated to the completion event. Rejects duplicate active IDs until the prior request terminates.
+  - `scene_id`: non-empty (trimmed) identifier passed to the scene anchor registry. Never falls back to another connected window if the scene is missing, inactive, backgrounded, hidden, busy, or disconnected.
+  - `text`: optional string content (whitespace-only treated as omitted).
+  - `url`: optional `http`/`https` URL string with a non-empty host (whitespace-only treated as omitted). Non-HTTP schemes (including `file://`), relative paths, and malformed URLs are rejected as `invalid_url`. At least one of `text` or `url` must be non-empty.
+  - `callback_route`: non-empty (trimmed) Faber `answer` route invoked once on `@MainActor` via `FaberAppleEvents.dispatch`.
+  - Passing anything other than a 5-element string list throws `FaberSermoFault(kind: "invalid_argument")` (or `wrong_type` for non-list openers).
+- **Synchronous return payload (`FaberAppleShareResult`):**
+  - `"accepted"`: Presentation started. Exactly **one** terminal completion event is guaranteed to be delivered to `callback_route` on `@MainActor`.
+  - `"rejected\n<reason>"`: Request was rejected synchronously; **no** callback is dispatched and no scene/window/presenter is retained. Defined reasons:
+    - Input validation: `invalid_id`, `invalid_scene_id`, `invalid_callback_route`, `empty_content`, `invalid_url`
+    - Platform / host: `unsupported` (non-iOS targets), `host_unavailable` (`src/share.fab` fallback when no host is installed)
+    - Scene & presenter state: `duplicate_request`, `missing_anchor`, `stale_anchor`, `scene_disconnected`, `scene_mismatch`, `scene_inactive`, `scene_in_background`, `window_hidden`, `missing_presenter`, `presenter_detached`, `busy_existing_presentation`, `busy_transition_in_progress`, `presentation_error`
+- **Completion callback JSON payload (`FaberAppleShareEvent`):**
+  ```json
+  {"activity_type":"com.apple.UIKit.activity.CopyToPasteboard","completed":true,"error":"","id":"share-1","outcome":"completed","scene_id":"main"}
+  ```
+  - `outcome`: `"completed"` (`completed: true`), `"cancelled"` (user dismissed sheet without completing), or `"failed"` (asynchronous presentation/activity error, or originating scene disconnected while active).
+  - Duplicate UIKit completions and late events after scene disconnect or `FaberAppleShare.cancelAll()` are dropped so callers receive strictly one terminal reply per accepted request.
+- **iPad popover anchor:** When `popoverPresentationController` is present (iPad), `sourceView` is set to the originating presenter's loaded view (or its window), `sourceRect` is set to a valid centered `1×1` rect inside `sourceView.bounds`, and `permittedArrowDirections` is `[]` so presentation never crashes.
 
 ## Adding to Xcode or SwiftPM
 

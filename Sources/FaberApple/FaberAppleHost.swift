@@ -709,6 +709,24 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleProcess.listJSON()
     }
 
+    // MARK: - apple:ios/*
+
+    open func apple_ios_share(_ args: [String]) throws -> String {
+        guard args.count == 5 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:ios/share expects [id, sceneId, text, url, callbackRoute]"
+            )
+        }
+        return FaberAppleShare.present(
+            id: args[0],
+            sceneID: args[1],
+            text: args[2],
+            url: args[3],
+            callbackRoute: args[4]
+        )
+    }
+
     // MARK: - Dynamic FaberSermo Dispatch
 
     /// Install this host directly onto `FaberSermo` for dynamic route dispatch.
@@ -991,6 +1009,9 @@ open class FaberAppleHost: @unchecked Sendable {
             return try apple_macos_process_is_running(id)
         case "apple:macos/process/list":
             return try apple_macos_process_list()
+        case "apple:ios/share":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_ios_share(args)
         default:
             throw FaberSermoFault(kind: "unavailable", message: "unsupported ad route: \(route)")
         }

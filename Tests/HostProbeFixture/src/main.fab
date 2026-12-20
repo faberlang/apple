@@ -42,3 +42,21 @@ fn probe_unsubscribe_lifecycle(string name) → bool {
 answer 'probe:unsubscribe_lifecycle' (string name) → bool {
     return probe_unsubscribe_lifecycle(name)
 }
+
+@ public
+fn probe_share(
+    string id,
+    string scene_id,
+    string text,
+    string url,
+    string callback_route
+) → string {
+    return apple.share(id, scene_id, text, url, callback_route)
+}
+
+answer 'probe:share' (list<string> args) → string {
+    if args.length() ≢ 5 {
+        return "rejected\ninvalid_args"
+    }
+    return probe_share(args[0], args[1], args[2], args[3], args[4])
+}
