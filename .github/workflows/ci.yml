@@ -10,13 +10,14 @@ jobs:
   swift-apple:
     runs-on: macos-15
     timeout-minutes: 45
-    env:
-      CI_ARTIFACTS_DIR: ${{ runner.temp }}/ci-artifacts
     steps:
       - uses: actions/checkout@v4
 
       - name: Prepare CI diagnostics directory
-        run: mkdir -p "$CI_ARTIFACTS_DIR"
+        run: |
+          CI_ARTIFACTS_DIR="${RUNNER_TEMP}/ci-artifacts"
+          mkdir -p "$CI_ARTIFACTS_DIR"
+          echo "CI_ARTIFACTS_DIR=$CI_ARTIFACTS_DIR" >> "$GITHUB_ENV"
 
       - name: Show runner, Xcode, Swift, and Simulator runtime versions
         run: |
