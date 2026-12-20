@@ -2,9 +2,77 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+STRICT=0
 
-echo "==> Running SwiftPM tests (macOS)"
-swift test --package-path "$ROOT"
+usage() {
+    cat <<'EOF'
+Usage: ./scripta/check [--strict]
+
+Verify FaberApple, FaberRuntime, Faber contracts, examples, and generated
+Swift 6 bindings using temporary build paths.
+
+Modes:
+  (default)   Local convenience mode: skips unavailable SDKs or faber CLI
+              (still rejects unknown flags and invalid explicit FABER paths).
+  --strict    Fail if any prerequisite, SDK, tool, emitter, test, or emitted
+              artifact check is missing, skipped, stale, or fails.
+
+Options:
+  --strict    Require every check to execute and pass with no skips
+  -h, --help  Show this help text
+
+Environment:
+  FABER       Path to the faber CLI (default: faber from PATH)
+
+Notes:
+  App builds and iOS Simulator orchestration remain separate commands
+  (see README.md).
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --strict)
+            STRICT=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown flag '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+SKIPPED_COUNT=0
+MACOS_MOD_DIR=""
+MACOS_SDK_PATH=""
+
+fail_or_skip() {
+    local message="$1"
+    if [[ "$STRICT" -eq 1 ]]; then
+        echo "ERROR: $message" >&2
+        exit 1
+    fi
+    SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+    echo "==> Skipping: $message"
+}
+
+require_cmd() {
+    local cmd="$1"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: required command '$cmd' not found in PATH" >&2
+        exit 1
+    fi
+}
+
+require_cmd swift
+require_cmd xcrun
+require_cmd python3
 
 TMP="$(mktemp -d)"
 cleanup() {
@@ -12,13 +80,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "==> Running SwiftPM tests (macOS, temporary scratch path)"
+swift test --package-path "$ROOT" --scratch-path "$TMP/swift-build"
+
 check_swift6_sdk() {
     local label="$1"
     local sdk_name="$2"
     local target="$3"
-    local sdk_path
-    if ! sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path 2>/dev/null)"; then
-        echo "==> Skipping $label ($sdk_name SDK not installed)"
+    local sdk_path=""
+    if ! sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path 2>/dev/null)" || [[ -z "$sdk_path" || ! -d "$sdk_path" ]]; then
+        fail_or_skip "$label ($sdk_name SDK not installed)"
         return 0
     fi
     local out="$TMP/build-$label"
@@ -32,23 +103,316 @@ check_swift6_sdk() {
         -parse-as-library -wmo -emit-module -module-name FaberApple \
         -I "$out" -emit-module-path "$out/FaberApple.swiftmodule" \
         "$ROOT"/Sources/FaberApple/*.swift -o "$out/FaberApple.o" -c
+    if [[ "$label" == "macos" ]]; then
+        MACOS_MOD_DIR="$out"
+        MACOS_SDK_PATH="$sdk_path"
+    fi
 }
 
 check_swift6_sdk macos macosx arm64-apple-macos15.0
 check_swift6_sdk iphoneos iphoneos arm64-apple-ios18.0
 check_swift6_sdk iphonesimulator iphonesimulator arm64-apple-ios18.0-simulator
 
-FABER_BIN="${FABER:-$(command -v faber || true)}"
-if [[ -n "$FABER_BIN" ]]; then
-    echo "==> Running faber check on src/*.fab and examples/hello-apple"
-    for f in "$ROOT"/src/*.fab; do
-        "$FABER_BIN" check "$f"
-    done
-    "$FABER_BIN" check "$ROOT/examples/hello-apple/src/main.fab"
-    echo "==> Running generated host probe"
-    FABER="$FABER_BIN" "$ROOT/scripta/host-probe"
+check_swift_emitter() {
+    local faber_bin="$1"
+    local targets_out
+    if ! targets_out="$("$faber_bin" targets 2>&1)"; then
+        echo "ERROR: '$faber_bin targets' failed:" >&2
+        echo "$targets_out" >&2
+        exit 1
+    fi
+
+    local plugin_path
+    plugin_path="$(python3 - "$targets_out" <<'PY'
+import re
+import sys
+
+lines = sys.argv[1].splitlines()
+swift_line = None
+for line in lines:
+    if line.startswith("swift "):
+        swift_line = line
+        break
+if swift_line is None:
+    sys.stderr.write("ERROR: `faber targets` did not report a 'swift' emitter target\n")
+    sys.exit(1)
+avail = re.search(r"\bavailable=(\S+)", swift_line)
+if not avail or avail.group(1) != "yes":
+    sys.stderr.write(f"ERROR: Swift emitter is unavailable or incompatible: {swift_line}\n")
+    sys.exit(1)
+plugin = re.search(r"\bplugin=(.+)$", swift_line)
+if plugin:
+    print(plugin.group(1).strip())
+PY
+)"
+
+    if [[ -n "$plugin_path" ]]; then
+        echo "==> Selected swift emitter plugin: $plugin_path"
+        if [[ ! -f "$plugin_path" || ! -x "$plugin_path" ]]; then
+            echo "ERROR: selected swift emitter plugin is not executable: $plugin_path" >&2
+            exit 1
+        fi
+        local caps_out
+        if ! caps_out="$("$plugin_path" capabilities 2>&1)"; then
+            echo "ERROR: '$plugin_path capabilities' failed:" >&2
+            echo "$caps_out" >&2
+            exit 1
+        fi
+        python3 - "$caps_out" <<'PY'
+import json
+import sys
+
+try:
+    caps = json.loads(sys.argv[1])
+except Exception as exc:
+    sys.stderr.write(f"ERROR: invalid JSON from swift emitter capabilities: {exc}\n")
+    sys.exit(1)
+if not isinstance(caps, dict):
+    sys.stderr.write("ERROR: swift emitter capabilities must be a JSON object\n")
+    sys.exit(1)
+if caps.get("target") != "swift":
+    sys.stderr.write(f"ERROR: swift emitter target mismatch: {caps.get('target')!r}\n")
+    sys.exit(1)
+if not caps.get("supports_package"):
+    sys.stderr.write("ERROR: swift emitter does not declare supports_package=true\n")
+    sys.exit(1)
+if not caps.get("supports_emit_library"):
+    sys.stderr.write("ERROR: swift emitter does not declare supports_emit_library=true\n")
+    sys.exit(1)
+protocol = caps.get("protocol_version")
+if isinstance(protocol, bool) or not isinstance(protocol, int):
+    sys.stderr.write(f"ERROR: swift emitter missing integer protocol_version: {protocol!r}\n")
+    sys.exit(1)
+schema_versions = caps.get("schema_versions")
+if not isinstance(schema_versions, dict) or isinstance(schema_versions.get("hir"), bool) or not isinstance(schema_versions.get("hir"), int):
+    sys.stderr.write(f"ERROR: swift emitter missing integer schema_versions.hir: {schema_versions!r}\n")
+    sys.exit(1)
+print(
+    f"==> Swift emitter capabilities: protocol={protocol} hir={schema_versions['hir']} "
+    f"package=true library=true"
+)
+PY
+    else
+        echo "==> Selected swift emitter: built-in (reported available by faber targets)"
+    fi
+}
+
+run_hello_ios_tests() {
+    local faber_bin="$1"
+    local test_log="$TMP/hello-ios-test.log"
+    echo "==> Running co-located Faber tests: examples/hello-ios"
+    set +e
+    "$faber_bin" test --forbid-only "$ROOT/examples/hello-ios" >"$test_log" 2>&1
+    local test_status=$?
+    set -e
+    cat "$test_log"
+    if [[ "$test_status" -ne 0 ]]; then
+        echo "ERROR: faber test failed for examples/hello-ios (exit $test_status)" >&2
+        exit 1
+    fi
+    python3 - "$test_log" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+lines = text.splitlines()
+summary_lines = [line.strip() for line in lines if line.strip().startswith("test result:")]
+if not summary_lines:
+    sys.stderr.write("ERROR: faber test output missing 'test result:' summary line\n")
+    sys.exit(1)
+for line in summary_lines:
+    if not line.startswith("test result: ok."):
+        sys.stderr.write(f"ERROR: faber test reported non-passing summary: {line}\n")
+        sys.exit(1)
+match = re.fullmatch(
+    r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) blocked; (\d+) skipped",
+    summary_lines[-1],
+)
+if not match:
+    sys.stderr.write(f"ERROR: unrecognized faber test summary: {summary_lines[-1]}\n")
+    sys.exit(1)
+passed, failed, blocked, skipped = (int(group) for group in match.groups())
+ok_lines = sum(1 for line in lines if re.match(r"^ok\s+", line))
+if passed <= 0:
+    sys.stderr.write(f"ERROR: expected nonzero Faber test inventory, got {passed} passed\n")
+    sys.exit(1)
+if failed != 0 or blocked != 0 or skipped != 0:
+    sys.stderr.write(
+        f"ERROR: expected zero failed/blocked/skipped tests, got "
+        f"failed={failed} blocked={blocked} skipped={skipped}\n"
+    )
+    sys.exit(1)
+if ok_lines != passed:
+    sys.stderr.write(
+        f"ERROR: Faber test output count mismatch: saw {ok_lines} 'ok' lines, "
+        f"summary reported {passed} passed\n"
+    )
+    sys.exit(1)
+print(f"==> Verified hello-ios Faber test inventory: {passed} passed, 0 failed, 0 blocked, 0 skipped")
+PY
+}
+
+emit_and_verify_swift() {
+    local faber_bin="$1"
+    local label="$2"
+    local pkg_dir="$3"
+    local module_name="$4"
+    shift 4
+    local emit_dir
+    emit_dir="$(mktemp -d "$TMP/emit-${label}-XXXXXX")"
+    local out_path="$emit_dir/Generated.swift"
+    local stamp_path="$emit_dir/.fresh-stamp"
+
+    echo "==> Emitting fresh Swift 6 library for $label to temporary path"
+    python3 -c '
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if p.exists() or p.is_symlink():
+    raise SystemExit(f"ERROR: refusing to reuse pre-existing emit path: {p}")
+pathlib.Path(sys.argv[2]).write_text("", encoding="utf-8")
+' "$out_path" "$stamp_path"
+
+    "$faber_bin" emit --package -t swift --library "$pkg_dir" -o "$out_path"
+
+    python3 - "$out_path" "$stamp_path" "$label" "$@" <<'PY'
+import hashlib
+import pathlib
+import re
+import sys
+
+out_path = pathlib.Path(sys.argv[1])
+stamp_path = pathlib.Path(sys.argv[2])
+label = sys.argv[3]
+markers = sys.argv[4:]
+
+if not out_path.is_file() or out_path.is_symlink():
+    sys.stderr.write(f"ERROR: emitted Swift library for {label} was not created as a regular file: {out_path}\n")
+    sys.exit(1)
+
+out_stat = out_path.stat()
+stamp_stat = stamp_path.stat()
+if out_stat.st_size == 0:
+    sys.stderr.write(f"ERROR: emitted Swift library for {label} is empty: {out_path}\n")
+    sys.exit(1)
+if out_stat.st_mtime_ns < stamp_stat.st_mtime_ns:
+    sys.stderr.write(
+        f"ERROR: emitted Swift library for {label} appears stale "
+        f"(mtime_ns={out_stat.st_mtime_ns} < stamp_ns={stamp_stat.st_mtime_ns}): {out_path}\n"
+    )
+    sys.exit(1)
+
+raw = out_path.read_bytes()
+content = raw.decode("utf-8")
+if not content.strip():
+    sys.stderr.write(f"ERROR: emitted Swift library for {label} is whitespace-only: {out_path}\n")
+    sys.exit(1)
+
+missing = [marker for marker in markers if marker not in content]
+if missing:
+    sys.stderr.write(
+        f"ERROR: emitted Swift library for {label} missing expected declarations "
+        f"(possible stale or incompatible emitter output): {', '.join(missing)}\n"
+    )
+    sys.exit(1)
+
+if re.search(r"(?m)^\s*@main\b", content) or re.search(r"(?m)^\s*(?:public\s+)?func\s+main\s*\(", content):
+    sys.stderr.write(
+        f"ERROR: emitted Swift library for {label} unexpectedly contains an executable entry point\n"
+    )
+    sys.exit(1)
+
+digest = hashlib.sha256(raw).hexdigest()[:12]
+print(f"==> Verified emitted Swift library ({label}): {out_stat.st_size} bytes, sha256={digest}")
+PY
+
+    if [[ -n "$MACOS_MOD_DIR" && -n "$MACOS_SDK_PATH" ]]; then
+        echo "==> Swift 6 typecheck of emitted $label against FaberRuntime"
+        swiftc -swift-version 6 -sdk "$MACOS_SDK_PATH" -target arm64-apple-macos15.0 \
+            -parse-as-library -wmo -typecheck -I "$MACOS_MOD_DIR" \
+            -module-name "$module_name" "$out_path"
+    else
+        fail_or_skip "emitted $label Swift 6 typecheck (macosx SDK not installed)"
+    fi
+}
+
+FABER_EXPLICIT=0
+if [[ -n "${FABER:-}" ]]; then
+    FABER_EXPLICIT=1
+    FABER_BIN="$FABER"
 else
-    echo "==> Skipping faber check and host probe (faber CLI not found in PATH)"
+    FABER_BIN="$(command -v faber || true)"
 fi
 
-echo "==> All checks passed"
+if [[ -z "$FABER_BIN" ]]; then
+    fail_or_skip "faber checks, hello-ios tests, Swift emission, and host probe (faber CLI not found in PATH)"
+elif [[ ! -x "$FABER_BIN" ]]; then
+    if [[ "$STRICT" -eq 1 || "$FABER_EXPLICIT" -eq 1 ]]; then
+        echo "ERROR: faber CLI is not executable: $FABER_BIN" >&2
+        exit 1
+    fi
+    fail_or_skip "faber checks, hello-ios tests, Swift emission, and host probe (faber CLI not executable: $FABER_BIN)"
+else
+    FABER_VERSION="$("$FABER_BIN" --version)"
+    echo "==> Using faber: $FABER_BIN ($FABER_VERSION)"
+
+    check_swift_emitter "$FABER_BIN"
+
+    shopt -s nullglob
+    CONTRACT_FILES=("$ROOT"/src/*.fab)
+    shopt -u nullglob
+    if [[ "${#CONTRACT_FILES[@]}" -eq 0 ]]; then
+        echo "ERROR: no contract files found under $ROOT/src/*.fab" >&2
+        exit 1
+    fi
+
+    echo "==> Running faber check on ${#CONTRACT_FILES[@]} contract files (src/*.fab)"
+    for f in "${CONTRACT_FILES[@]}"; do
+        "$FABER_BIN" check "$f"
+    done
+
+    echo "==> Running faber check --package on examples/hello-apple and examples/hello-ios"
+    "$FABER_BIN" check --package "$ROOT/examples/hello-apple"
+    "$FABER_BIN" check --package "$ROOT/examples/hello-ios"
+
+    run_hello_ios_tests "$FABER_BIN"
+
+    emit_and_verify_swift "$FABER_BIN" "hello-apple" "$ROOT/examples/hello-apple" "HelloApple" \
+        "import FaberRuntime" \
+        "public protocol FaberHost" \
+        "public func faberInstallRoutes()" \
+        "public func installFaberHost(_ host: any FaberHost)" \
+        "public func greeting_summary(" \
+        "public func record_tap("
+
+    emit_and_verify_swift "$FABER_BIN" "hello-ios" "$ROOT/examples/hello-ios" "HelloIOS" \
+        "import FaberRuntime" \
+        "public func new_store(" \
+        "public func load_store(" \
+        "public func add_note(" \
+        "public func edit_note(" \
+        "public func delete_note(" \
+        "public func pending_save(" \
+        "public func background_save(" \
+        "public func acknowledge_write(" \
+        "public func encode_notes(" \
+        "public func decode_notes(" \
+        "public func new_app(" \
+        "public func start_app(" \
+        "public func load_app(" \
+        "public func transition_phase(" \
+        "public func receive_tick("
+
+    echo "==> Running generated host probe"
+    FABER="$FABER_BIN" "$ROOT/scripta/host-probe"
+fi
+
+if [[ "$STRICT" -eq 1 && "$SKIPPED_COUNT" -ne 0 ]]; then
+    echo "ERROR: strict mode forbids skipped prerequisites (skipped=$SKIPPED_COUNT)" >&2
+    exit 1
+fi
+
+if [[ "$SKIPPED_COUNT" -gt 0 ]]; then
+    echo "==> Convenience checks passed ($SKIPPED_COUNT skipped; use --strict to require all checks)"
+else
+    echo "==> All checks passed"
+fi
