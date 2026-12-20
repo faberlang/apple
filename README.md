@@ -23,7 +23,8 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/accessibility/*` & `apple:macos/windows/*`: Accessibility trust (`is_trusted`, `request_trust`), top-left-normalized `NSScreen` geometry (`screens`), and `AXUIElement` window inspection, focusing, moving, and resizing (`focused`, `list`, `set_frame`, `set_focused_frame`, `focus`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
   - `apple:ios/share`: iOS-only `UIActivityViewController` share sheet for text and `http`/`https` URLs, anchored strictly to the originating scene (with valid iPad popover anchor) and returning correlated completion events via `FaberAppleEvents`
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`) under route namespace `@faberlang/apple`.
+  - `apple:ios/haptics/*`: iOS-only UIKit feedback generators (`selection`, `impact`, `notification`) invoked on `@MainActor`, returning explicit acceptance vs invalid/unsupported results without implying perceptible hardware vibration
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 - **`Tests/HostProbeFixture/`**: Reusable Swift 6 CLI probe exercising freshly emitted `FaberHost` bindings and dynamic `FaberAppleHost.dispatch` routing against the real `FaberRuntime` and `FaberApple` products.
 
@@ -333,6 +334,33 @@ Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 
   - `outcome`: `"completed"` (`completed: true`), `"cancelled"` (user dismissed sheet without completing), or `"failed"` (asynchronous presentation/activity error, or originating scene disconnected while active).
   - Duplicate UIKit completions and late events after scene disconnect or `FaberAppleShare.cancelAll()` are dropped so callers receive strictly one terminal reply per accepted request.
 - **iPad popover anchor:** When `popoverPresentationController` is present (iPad), `sourceView` is set to the originating presenter's loaded view (or its window), `sourceRect` is set to a valid centered `1×1` rect inside `sourceView.bounds`, and `permittedArrowDirections` is `[]` so presentation never crashes.
+
+## iOS Haptic Feedback (`apple:ios/haptics/*`)
+
+`apple:ios/haptics/*` (canonical `@faberlang/apple:ios/haptics/*`, contract in `src/haptics.fab`, helper `FaberAppleHaptics`) exposes UIKit feedback generators on `@MainActor`.
+
+| Route | Opener payload | Return | Faber wrapper (`src/haptics.fab`) |
+| --- | --- | --- | --- |
+| `apple:ios/haptics/selection` | none | `string` | `selection() → string` |
+| `apple:ios/haptics/impact` | `style` (`string`: `"light"`, `"medium"`, `"heavy"`, `"soft"`, `"rigid"`) | `string` | `impact(string style) → string` |
+| `apple:ios/haptics/notification` | `kind` (`string`: `"success"`, `"warning"`, `"error"`) | `string` | `notification(string kind) → string` |
+
+- **Availability:** Supported on **iOS 18+** (all `UIKit` imports and feedback generator types are guarded with `#if os(iOS)`). On **macOS**, tvOS, watchOS, and visionOS, inputs are still validated first; valid requests synchronously return `"rejected\nunsupported"` with **zero** feedback triggered (no `NSHapticFeedbackManager` or other macOS feedback API is used).
+- **Main-actor marshalling:** Calls made from background threads are marshalled synchronously onto `@MainActor` before invoking `UISelectionFeedbackGenerator`, `UIImpactFeedbackGenerator`, or `UINotificationFeedbackGenerator`.
+- **Synchronous return payload (`FaberAppleHapticsResult`):**
+  - `"accepted"`: The UIKit feedback generator was invoked on `@MainActor`. **Important:** `"accepted"` does **not** guarantee perceptible hardware vibration (for example on Simulator, devices without a Taptic Engine, disabled system haptics, silent/muted states, or Low Power Mode).
+  - `"rejected\n<reason>"`:
+    - `invalid_style`: empty, whitespace-padded, mixed-case, or unknown style/kind token (validated before platform dispatch; produces zero generator calls on iOS).
+    - `unsupported`: valid request on a non-iOS platform (macOS, tvOS, watchOS, visionOS).
+    - `host_unavailable`: `src/haptics.fab` wrapper fallback when no host is installed (direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")`).
+  - Dynamic dispatch throws `FaberSermoFault(kind: "wrong_type")` when a non-string opener is passed to `apple:ios/haptics/impact` or `apple:ios/haptics/notification`.
+- **Limits of Simulator evidence:** iOS Simulator executes the real `UISelectionFeedbackGenerator`, `UIImpactFeedbackGenerator`, and `UINotificationFeedbackGenerator` API paths on `@MainActor`, proving compilation, main-actor marshalling, and absence of runtime crashes. Simulator does **not** have a Taptic Engine and cannot verify physical actuation, relative intensity, or tactile distinction between styles.
+- **Physical-device sensory check (required for tactile sign-off):**
+  1. Run on a physical iPhone with **Settings → Sounds & Haptics → System Haptics** enabled and Low Power Mode disabled.
+  2. Trigger `selection()` — confirm a crisp, subtle tick.
+  3. Trigger `impact("light")`, `impact("medium")`, `impact("heavy")`, `impact("soft")`, and `impact("rigid")` in sequence — confirm distinct intensity and sharpness differences (especially `soft` vs `rigid` and `light` vs `heavy`).
+  4. Trigger `notification("success")`, `notification("warning")`, and `notification("error")` — confirm the three distinct multi-pulse UIKit patterns.
+  5. Repeat with **System Haptics** disabled (or on an iPad without a Taptic Engine) — confirm requests still return `"accepted"` without crashing and document that callers must not treat `"accepted"` as proof of physical vibration.
 
 ## Adding to Xcode or SwiftPM
 

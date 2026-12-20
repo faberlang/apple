@@ -62,6 +62,33 @@ answer 'probe:share' (list<string> args) → string {
 }
 
 @ public
+fn probe_haptics_selection() → string {
+    return apple.haptics_selection()
+}
+
+answer 'probe:haptics_selection' () → string {
+    return probe_haptics_selection()
+}
+
+@ public
+fn probe_haptics_impact(string style) → string {
+    return apple.haptics_impact(style)
+}
+
+answer 'probe:haptics_impact' (string style) → string {
+    return probe_haptics_impact(style)
+}
+
+@ public
+fn probe_haptics_notification(string kind) → string {
+    return apple.haptics_notification(kind)
+}
+
+answer 'probe:haptics_notification' (string kind) → string {
+    return probe_haptics_notification(kind)
+}
+
+@ public
 fn probe_keychain_get_checked(string id, string service, string account, string callback_route) → bool {
     return apple.keychain_get_checked(id, service, account, callback_route)
 }
