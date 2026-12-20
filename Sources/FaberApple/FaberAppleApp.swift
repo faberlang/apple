@@ -122,15 +122,19 @@ public enum FaberAppleEvents {
     }
 
     /// Invoke a Faber `answer` route serially on `@MainActor` with a string payload, logging any uncaught fault.
+    /// When `shouldDeliver` returns `false` on `@MainActor` (for example after subscription replacement,
+    /// removal, or a newer lifecycle transition), the late event is dropped without invoking `route`.
     public static func dispatch(
         route: String,
         payload: String = "",
         logSubsystem: String = "org.faberlang.apple",
-        logCategory: String = "events"
+        logCategory: String = "events",
+        shouldDeliver: @escaping @Sendable () -> Bool = { true }
     ) {
         let trimmed = route.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         FaberAppleMain.async {
+            guard shouldDeliver() else { return }
             do {
                 _ = try FaberSermo.answer(trimmed, opener: payload)
             } catch {
@@ -140,6 +144,160 @@ public enum FaberAppleEvents {
                     category: logCategory
                 )
             }
+        }
+    }
+}
+
+/// Normalized cross-Apple application lifecycle phases reported by the host shell.
+public enum FaberAppleLifecyclePhase: String, Sendable, Equatable, CaseIterable {
+    case active
+    case inactive
+    case background
+
+    public init?(token: String) {
+        self.init(rawValue: token)
+    }
+}
+
+/// Pending serialized lifecycle callback delivery tagged with subscription identity and sequence.
+struct FaberAppleLifecycleDelivery: Sendable, Equatable {
+    let name: String
+    let token: UUID
+    let sequence: Int
+    let route: String
+    let phase: FaberAppleLifecyclePhase
+}
+
+/// Thread-safe registry managing named lifecycle subscriptions, initial phase delivery,
+/// transition deduplication, replacement, removal, and late-event rejection.
+final class FaberAppleLifecycleRegistry: @unchecked Sendable {
+    typealias DeliverySink = @Sendable (FaberAppleLifecycleDelivery, @escaping @Sendable () -> Bool) -> Void
+
+    private struct Subscription {
+        let token: UUID
+        let route: String
+        var lastDeliveredSequence: Int
+    }
+
+    private let lock = NSLock()
+    private var phase: FaberAppleLifecyclePhase?
+    private var nextSequence = 0
+    private var subscriptions: [String: Subscription] = [:]
+    private let deliver: DeliverySink
+
+    init(
+        deliver: @escaping DeliverySink = { delivery, shouldDeliver in
+            FaberAppleEvents.dispatch(
+                route: delivery.route,
+                payload: delivery.phase.rawValue,
+                logCategory: "lifecycle",
+                shouldDeliver: shouldDeliver
+            )
+        }
+    ) {
+        self.deliver = deliver
+    }
+
+    func currentPhase() -> FaberAppleLifecyclePhase? {
+        lock.lock()
+        defer { lock.unlock() }
+        return phase
+    }
+
+    func subscribe(name rawName: String, route rawRoute: String) -> Bool {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let route = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !route.isEmpty else {
+            return false
+        }
+
+        let initialDelivery: FaberAppleLifecycleDelivery?
+        lock.lock()
+        let token = UUID()
+        subscriptions[name] = Subscription(token: token, route: route, lastDeliveredSequence: 0)
+        if let current = phase {
+            nextSequence += 1
+            initialDelivery = FaberAppleLifecycleDelivery(
+                name: name,
+                token: token,
+                sequence: nextSequence,
+                route: route,
+                phase: current
+            )
+        } else {
+            initialDelivery = nil
+        }
+        lock.unlock()
+
+        if let initialDelivery {
+            enqueue(initialDelivery)
+        }
+        return true
+    }
+
+    func unsubscribe(name rawName: String) -> Bool {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            return false
+        }
+        lock.lock()
+        let removed = subscriptions.removeValue(forKey: name) != nil
+        lock.unlock()
+        return removed
+    }
+
+    func report(_ nextPhase: FaberAppleLifecyclePhase) -> Bool {
+        let deliveries: [FaberAppleLifecycleDelivery]
+        lock.lock()
+        if phase == nextPhase {
+            lock.unlock()
+            return false
+        }
+        phase = nextPhase
+        nextSequence += 1
+        let sequence = nextSequence
+        deliveries = subscriptions.map { name, sub in
+            FaberAppleLifecycleDelivery(
+                name: name,
+                token: sub.token,
+                sequence: sequence,
+                route: sub.route,
+                phase: nextPhase
+            )
+        }
+        lock.unlock()
+
+        for delivery in deliveries {
+            enqueue(delivery)
+        }
+        return true
+    }
+
+    func reset() {
+        lock.lock()
+        phase = nil
+        subscriptions.removeAll()
+        lock.unlock()
+    }
+
+    func claimDelivery(_ delivery: FaberAppleLifecycleDelivery) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var sub = subscriptions[delivery.name],
+              sub.token == delivery.token,
+              sub.route == delivery.route,
+              delivery.sequence > sub.lastDeliveredSequence
+        else {
+            return false
+        }
+        sub.lastDeliveredSequence = delivery.sequence
+        subscriptions[delivery.name] = sub
+        return true
+    }
+
+    private func enqueue(_ delivery: FaberAppleLifecycleDelivery) {
+        deliver(delivery) { [weak self] in
+            self?.claimDelivery(delivery) ?? false
         }
     }
 }
@@ -193,7 +351,7 @@ final class FaberAppleTimerRegistry: @unchecked Sendable {
 
 #if os(macOS)
 @MainActor
-private final class FaberAppleAppDelegate: NSObject, NSApplicationDelegate {
+final class FaberAppleAppDelegate: NSObject, NSApplicationDelegate {
     let launchRoute: String
     let terminateRoute: String
 
@@ -207,6 +365,18 @@ private final class FaberAppleAppDelegate: NSObject, NSApplicationDelegate {
         FaberAppleEvents.dispatch(route: launchRoute, payload: "")
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        FaberAppleApp.reportLifecyclePhase(.active)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        FaberAppleApp.reportLifecyclePhase(.inactive)
+    }
+
+    func applicationDidHide(_ notification: Notification) {
+        FaberAppleApp.reportLifecyclePhase(.background)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         FaberAppleEvents.dispatch(route: terminateRoute, payload: "")
     }
@@ -216,10 +386,53 @@ private final class FaberAppleAppDelegate: NSObject, NSApplicationDelegate {
 /// App lifecycle, event loop runner, activation policy, named timers, and Launch at Login.
 public enum FaberAppleApp {
     private static let timerRegistry = FaberAppleTimerRegistry()
+    private static let lifecycleRegistry = FaberAppleLifecycleRegistry()
     #if os(macOS)
     @MainActor
     private static var retainedDelegate: FaberAppleAppDelegate?
     #endif
+
+    /// Current aggregate lifecycle phase reported by the application shell, or `nil` if unset.
+    public static var lifecyclePhase: FaberAppleLifecyclePhase? {
+        lifecycleRegistry.currentPhase()
+    }
+
+    /// Record the actual aggregate lifecycle phase from the application shell (SwiftUI `ScenePhase`
+    /// or AppKit delegate). Duplicate consecutive phases are ignored.
+    /// Returns `true` if the phase changed and transitions were queued.
+    @discardableResult
+    public static func reportLifecyclePhase(_ phase: FaberAppleLifecyclePhase) -> Bool {
+        lifecycleRegistry.report(phase)
+    }
+
+    /// Record a raw phase token (`"active"`, `"inactive"`, or `"background"`).
+    /// Unknown tokens are ignored and return `false` without mutating state.
+    @discardableResult
+    public static func reportLifecyclePhase(_ rawPhase: String) -> Bool {
+        guard let phase = FaberAppleLifecyclePhase(token: rawPhase) else {
+            return false
+        }
+        return lifecycleRegistry.report(phase)
+    }
+
+    /// Register or replace a named lifecycle callback subscription.
+    /// If the application shell has already reported a real aggregate phase, delivers it
+    /// immediately as the initial event via `FaberAppleEvents`.
+    @discardableResult
+    public static func subscribeLifecycle(name: String, callbackRoute: String) -> Bool {
+        lifecycleRegistry.subscribe(name: name, route: callbackRoute)
+    }
+
+    /// Remove a named lifecycle callback subscription. Returns `true` if removed.
+    @discardableResult
+    public static func unsubscribeLifecycle(name: String) -> Bool {
+        lifecycleRegistry.unsubscribe(name: name)
+    }
+
+    /// Remove all lifecycle subscriptions and clear the reported phase (useful in tests).
+    public static func resetLifecycle() {
+        lifecycleRegistry.reset()
+    }
 
     /// Start the macOS `NSApplication` runloop, invoke `launchRoute` once finished launching,
     /// and invoke `terminateRoute` before exit. Does not return until the application quits.

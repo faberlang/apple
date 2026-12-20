@@ -6,6 +6,8 @@ locale = "en"
 
 answer 'apple:fs/read_text' (string path) external → string
 answer 'apple:fs/read_text_checked' (string path) external → string
+answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
+answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
 
 @ public
 fn read_text(string path) → string {
@@ -15,4 +17,14 @@ fn read_text(string path) → string {
 @ public
 fn read_text_checked(string path) → string {
     return call 'apple:fs/read_text_checked' (path) ⊥ "error\nhost unavailable"
+}
+
+@ public
+fn subscribe_lifecycle(string name, string callback_route) → bool {
+    return call 'apple:app/subscribe_lifecycle' ([name, callback_route]) ⊥ false
+}
+
+@ public
+fn unsubscribe_lifecycle(string name) → bool {
+    return call 'apple:app/unsubscribe_lifecycle' (name) ⊥ false
 }

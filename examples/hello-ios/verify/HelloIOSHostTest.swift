@@ -158,6 +158,7 @@ private func runAllChecks() throws {
     try FileManager.default.createDirectory(at: baseTemp, withIntermediateDirectories: true)
     defer {
         FaberAppleApp.stopAllTimers()
+        FaberAppleApp.resetLifecycle()
         FaberAppleEvents.removeAllUIInvalidationObservers()
         FaberSermo.reset()
         try? FileManager.default.removeItem(at: baseTemp)
@@ -173,6 +174,7 @@ private func runAllChecks() throws {
         let invalidations = InvalidationCounter()
         defer {
             FaberAppleApp.stopAllTimers()
+            FaberAppleApp.resetLifecycle()
             FaberAppleEvents.removeAllUIInvalidationObservers()
             UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
             FaberSermo.reset()
@@ -180,6 +182,7 @@ private func runAllChecks() throws {
         do {
             try FileManager.default.createDirectory(at: caseRoot, withIntermediateDirectories: true)
             FaberSermo.reset()
+            FaberAppleApp.resetLifecycle()
             FaberAppleEvents.removeAllUIInvalidationObservers()
             faberInstallRoutes()
             installFaberHost(host)
@@ -525,6 +528,7 @@ private func runAllChecks() throws {
 
         // Reset only the harness's global state before exercising the non-resetting store bootstrap.
         FaberSermo.reset()
+        FaberAppleApp.resetLifecycle()
         FaberAppleEvents.removeAllUIInvalidationObservers()
 
         var installCalls = 0
@@ -557,6 +561,7 @@ private func runAllChecks() throws {
         try expectEqual(store.noteCount, 1)
         try expectEqual(store.tickCount, 0)
         try expectEqual(host.startedTimers.map(\.name), ["heartbeat-1"])
+        try expect(store.isLifecycleSubscribed, "store must hold active shared lifecycle subscription")
         try expectEqual(store.activeObserverToken, storeToken, "token must remain stable across initial phase")
 
         // Simulate view recreation and duplicate active phase delivery.
@@ -587,6 +592,7 @@ private func runAllChecks() throws {
         // Remove only the store's token; the second observer must keep receiving notifications.
         store.teardown()
         try expect(!store.isObserving, "teardown must detach store observer")
+        try expect(!store.isLifecycleSubscribed, "teardown must unsubscribe shared lifecycle route")
         try expect(store.activeObserverToken == nil, "teardown must clear store token")
         store.teardown() // idempotent
 
@@ -693,6 +699,90 @@ private func runAllChecks() throws {
         try expectEqual(try Data(contentsOf: fileURL), corruptBytes, "exact corrupt bytes must remain preserved")
 
         store.teardown()
+    }
+
+    // 9. Shared lifecycle subscription: initial inactive/background (pre-reported & normal),
+    //    duplicates, stale ticks, pause/resume, replacement, removal, and start_timer fault.
+    runCase("store-shared-lifecycle-initial-phases-duplicates-replace-and-fault") { root, host, _ in
+        let fileURL = root
+            .appendingPathComponent(APP_STORAGE_DIR, isDirectory: true)
+            .appendingPathComponent(NOTES_FILENAME)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        let bootstrap = HelloIOSProcessBootstrap {
+            faberInstallRoutes()
+            installFaberHost(host)
+        }
+
+        // Case A: initial inactive via shared lifecycle contract does not start timer.
+        try Data("v1\n1\tTitle\tBody".utf8).write(to: fileURL)
+        let inactiveStore = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
+        inactiveStore.handleScenePhase("inactive")
+        try expectEqual(inactiveStore.phase, Models.PHASE_INACTIVE)
+        try expect(!inactiveStore.timerRunning)
+        try expectEqual(host.startedTimers.count, 0, "initial inactive must not start timer")
+        try expectEqual(host.writePaths.count, 0, "initial inactive clean store must not write")
+        let invAfterInactive = inactiveStore.invalidationCount
+
+        // Duplicate inactive is deduplicated with zero timer actions or invalidations.
+        inactiveStore.handleScenePhase("inactive")
+        try expectEqual(host.startedTimers.count, 0)
+        try expectEqual(inactiveStore.invalidationCount, invAfterInactive, "duplicate inactive must not invalidate")
+
+        // Stale tick while inactive is rejected.
+        FaberAppleEvents.dispatch(route: TICK_ROUTE, payload: "heartbeat-1")
+        try expectEqual(inactiveStore.tickCount, 0)
+        try expectEqual(inactiveStore.invalidationCount, invAfterInactive)
+
+        // Pause -> active -> stale tick check -> background -> active.
+        inactiveStore.handleScenePhase("active")
+        try expectEqual(host.startedTimers.map(\.name), ["heartbeat-1"])
+        try expect(inactiveStore.timerRunning)
+        FaberAppleEvents.dispatch(route: TICK_ROUTE, payload: "heartbeat-1")
+        try expectEqual(inactiveStore.tickCount, 1)
+        inactiveStore.handleScenePhase("background")
+        try expectEqual(host.stoppedTimers, ["heartbeat-1"])
+        try expect(!inactiveStore.timerRunning)
+        FaberAppleEvents.dispatch(route: TICK_ROUTE, payload: "heartbeat-1")
+        try expectEqual(inactiveStore.tickCount, 1, "tick while backgrounded must be rejected")
+
+        // Inject start_timer fault on resume and verify host_error surfaces through answer 'app:lifecycle'.
+        host.throwOnStartTimer = FaberSermoFault(kind: "unavailable", message: "timer backend down")
+        inactiveStore.handleScenePhase("active")
+        try expect(!inactiveStore.timerRunning, "failed start_timer must leave timer stopped")
+        try expect(inactiveStore.hostError.contains("timer backend down"), "start_timer fault must surface in hostError")
+        host.throwOnStartTimer = nil
+
+        // Replace shared lifecycle subscription and verify old store stops receiving future transitions.
+        var replacedEvents: [String] = []
+        FaberSermo.registerRoute("@test/hello-ios:replacement_lc") { opener in
+            replacedEvents.append((opener as? String) ?? "")
+            return nil
+        }
+        try expect(FaberAppleApp.subscribeLifecycle(name: LIFECYCLE_SUBSCRIPTION_NAME, callbackRoute: "@test/hello-ios:replacement_lc"))
+        try expectEqual(replacedEvents, ["active"], "replacement receives current aggregate phase immediately")
+        let invBeforeReplacedBg = inactiveStore.invalidationCount
+        inactiveStore.handleScenePhase("background")
+        try expectEqual(replacedEvents, ["active", "background"])
+        try expectEqual(inactiveStore.invalidationCount, invBeforeReplacedBg, "replaced subscription must not notify old route")
+        inactiveStore.teardown()
+
+        // Case B: shell pre-reports background before store opens a seeded session.
+        host.resetCounts()
+        FaberAppleApp.resetLifecycle()
+        try? FileManager.default.removeItem(at: fileURL)
+        try expect(FaberAppleApp.reportLifecyclePhase("background"))
+        let bgStore = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
+        bgStore.handleScenePhase("background")
+        try expectEqual(bgStore.phase, Models.PHASE_BACKGROUND)
+        try expect(!bgStore.timerRunning)
+        try expectEqual(host.startedTimers.count, 0, "initial background must not start timer")
+        try expectEqual(host.writePaths, [fileURL.path], "initial background of seeded store must flush once")
+        try expect(!bgStore.dirty, "flushed seeded store must be clean")
+        try expectEqual(bgStore.loadState, Models.LOAD_LOADED)
+        bgStore.teardown()
+        try expect(!bgStore.isLifecycleSubscribed)
+        try expectEqual(FaberAppleApp.unsubscribeLifecycle(name: LIFECYCLE_SUBSCRIPTION_NAME), false)
     }
 
     if failed > 0 {

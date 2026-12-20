@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import FaberApple
+@testable import FaberApple
 import FaberRuntime
 
 private final class StubHTTPURLProtocol: URLProtocol, @unchecked Sendable {
@@ -73,6 +73,7 @@ final class FaberAppleTests: XCTestCase {
     override func setUp() {
         super.setUp()
         FaberSermo.reset()
+        FaberAppleApp.resetLifecycle()
         FaberAppleEvents.removeAllUIInvalidationObservers()
         suiteName = "org.faberlang.apple.tests.\(UUID().uuidString)"
     }
@@ -83,6 +84,7 @@ final class FaberAppleTests: XCTestCase {
         FaberAppleHTTP.cancelAll()
         FaberAppleHTTP.setSession(nil)
         StubHTTPURLProtocol.configure(delayMs: 0, handler: nil)
+        FaberAppleApp.resetLifecycle()
         FaberAppleEvents.removeAllUIInvalidationObservers()
         if let suiteName {
             UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
@@ -1170,4 +1172,284 @@ final class FaberAppleTests: XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf: fileURL), Data(content.utf8))
     }
+
+    func testLifecycleRegistryDeterministicFakeSchedulerAndLateEvents() {
+        final class FakeDeliveryQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var queued: [(delivery: FaberAppleLifecycleDelivery, shouldDeliver: @Sendable () -> Bool)] = []
+            var delivered: [(route: String, phase: String)] = []
+
+            func enqueue(_ delivery: FaberAppleLifecycleDelivery, shouldDeliver: @escaping @Sendable () -> Bool) {
+                lock.lock()
+                queued.append((delivery, shouldDeliver))
+                lock.unlock()
+            }
+
+            var pendingCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return queued.count
+            }
+
+            func drainNext() {
+                lock.lock()
+                guard !queued.isEmpty else {
+                    lock.unlock()
+                    return
+                }
+                let item = queued.removeFirst()
+                lock.unlock()
+                if item.shouldDeliver() {
+                    delivered.append((route: item.delivery.route, phase: item.delivery.phase.rawValue))
+                }
+            }
+
+            func drainLast() {
+                lock.lock()
+                guard !queued.isEmpty else {
+                    lock.unlock()
+                    return
+                }
+                let item = queued.removeLast()
+                lock.unlock()
+                if item.shouldDeliver() {
+                    delivered.append((route: item.delivery.route, phase: item.delivery.phase.rawValue))
+                }
+            }
+        }
+
+        let queue = FakeDeliveryQueue()
+        let registry = FaberAppleLifecycleRegistry { delivery, shouldDeliver in
+            queue.enqueue(delivery, shouldDeliver: shouldDeliver)
+        }
+
+        // Validation rejects empty/whitespace name or route.
+        XCTAssertFalse(registry.subscribe(name: "", route: "@test/lc:a"))
+        XCTAssertFalse(registry.subscribe(name: "  ", route: "@test/lc:a"))
+        XCTAssertFalse(registry.subscribe(name: "main", route: ""))
+        XCTAssertFalse(registry.subscribe(name: "main", route: "\t\n"))
+        XCTAssertFalse(registry.unsubscribe(name: "  "))
+        XCTAssertFalse(registry.unsubscribe(name: "missing"))
+        XCTAssertNil(registry.currentPhase())
+
+        // Subscribe before any shell report: no synthetic active emitted.
+        XCTAssertTrue(registry.subscribe(name: "main", route: "@test/lc:v1"))
+        XCTAssertEqual(queue.pendingCount, 0)
+
+        // Initial inactive & duplicate suppression.
+        XCTAssertTrue(registry.report(.inactive))
+        XCTAssertFalse(registry.report(.inactive))
+        XCTAssertEqual(queue.pendingCount, 1)
+        queue.drainNext()
+        XCTAssertEqual(queue.delivered.count, 1)
+        XCTAssertEqual(queue.delivered[0].route, "@test/lc:v1")
+        XCTAssertEqual(queue.delivered[0].phase, "inactive")
+
+        // Out-of-order late event: queue active (seq 2) then background (seq 3), drain seq 3 first.
+        XCTAssertTrue(registry.report(.active))
+        XCTAssertTrue(registry.report(.background))
+        XCTAssertEqual(queue.pendingCount, 2)
+        queue.drainLast() // background (seq 3) delivered
+        queue.drainNext() // late active (seq 2) must be dropped
+        XCTAssertEqual(queue.delivered.map(\.phase), ["inactive", "background"])
+
+        // Subscription replacement drops queued late event for old token and delivers initial current phase to new route.
+        XCTAssertTrue(registry.report(.active)) // queued for v1
+        XCTAssertTrue(registry.subscribe(name: "main", route: "@test/lc:v2")) // replaces v1, queues initial active for v2
+        XCTAssertEqual(queue.pendingCount, 2)
+        queue.drainNext() // late v1 event dropped
+        queue.drainNext() // v2 initial active delivered
+        XCTAssertEqual(queue.delivered.count, 3)
+        XCTAssertEqual(queue.delivered[2].route, "@test/lc:v2")
+        XCTAssertEqual(queue.delivered[2].phase, "active")
+
+        // Unsubscribe drops queued late event for removed subscription.
+        XCTAssertTrue(registry.report(.inactive))
+        XCTAssertEqual(queue.pendingCount, 1)
+        XCTAssertTrue(registry.unsubscribe(name: "main"))
+        XCTAssertFalse(registry.unsubscribe(name: "main"))
+        queue.drainNext()
+        XCTAssertEqual(queue.delivered.count, 3)
+
+        // Teardown/reset drops pending events even for active subscriptions.
+        XCTAssertTrue(registry.subscribe(name: "late", route: "@test/lc:late"))
+        XCTAssertEqual(queue.pendingCount, 1)
+        registry.reset()
+        XCTAssertNil(registry.currentPhase())
+        queue.drainNext()
+        XCTAssertEqual(queue.delivered.count, 3)
+    }
+
+    func testLifecycleRoutesDynamicDispatchMainActorAndReentrancy() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        // Invalid argument counts & wrong opener types fail with structured faults.
+        for route in ["apple:app/subscribe_lifecycle", "@faberlang/apple:app/subscribe_lifecycle"] {
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: []).readBool()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "invalid_argument")
+            }
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: ["only-name"]).readBool()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "invalid_argument")
+            }
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: 42).readBool()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "wrong_type")
+            }
+            XCTAssertFalse(try FaberSermo.open(route, opener: ["", "@test/lc:cb"]).readBool())
+            XCTAssertFalse(try FaberSermo.open(route, opener: ["sub", "  "]).readBool())
+        }
+        for route in ["apple:app/unsubscribe_lifecycle", "@faberlang/apple:app/unsubscribe_lifecycle"] {
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: 42).readBool()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "wrong_type")
+            }
+            XCTAssertFalse(try FaberSermo.open(route, opener: "missing").readBool())
+        }
+
+        // Background-thread phase report serializes callback delivery onto @MainActor.
+        final class Capture: @unchecked Sendable {
+            var events: [String] = []
+            var allOnMain = true
+        }
+        let capture = Capture()
+        let bgDelivered = expectation(description: "lifecycle background report delivered on main thread")
+        let reentrantDelivered = expectation(description: "re-entrant unsubscribe succeeds without deadlock")
+
+        FaberSermo.registerRoute("@test/lc:bg") { opener in
+            capture.allOnMain = capture.allOnMain && Thread.isMainThread
+            let phase = (opener as? String) ?? ""
+            capture.events.append(phase)
+            if phase == "background" {
+                bgDelivered.fulfill()
+            } else if phase == "active" {
+                // Re-entrant unsubscribe inside callback must not deadlock.
+                XCTAssertTrue(FaberAppleApp.unsubscribeLifecycle(name: "bg-sub"))
+                reentrantDelivered.fulfill()
+            }
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open("apple:app/subscribe_lifecycle", opener: ["bg-sub", "@test/lc:bg"]).readBool())
+        XCTAssertFalse(FaberAppleApp.reportLifecyclePhase("bogus"))
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.background))
+            XCTAssertFalse(FaberAppleApp.reportLifecyclePhase(.background))
+        }
+        wait(for: [bgDelivered], timeout: 2.0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.active))
+        }
+        wait(for: [reentrantDelivered], timeout: 2.0)
+
+        XCTAssertTrue(capture.allOnMain)
+        XCTAssertEqual(capture.events, ["background", "active"])
+        XCTAssertFalse(try FaberSermo.open("@faberlang/apple:app/unsubscribe_lifecycle", opener: "bg-sub").readBool())
+    }
+
+    func testLifecycleWebSocketStateReconciliationOnResume() throws {
+        final class FakeWSAppleHost: FaberAppleHost, @unchecked Sendable {
+            var states: [String: String] = ["stream": "open"]
+            var reconnectIDs: [String] = []
+
+            override func apple_ws_state(_ id: String) throws -> String {
+                states[id] ?? "none"
+            }
+
+            override func apple_ws_connect(_ args: [String]) throws -> Bool {
+                guard let id = args.first else { return false }
+                reconnectIDs.append(id)
+                states[id] = "open"
+                return true
+            }
+        }
+
+        let host = FakeWSAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        var observedPhases: [String] = []
+        FaberSermo.registerRoute("@test/ws:reconcile_lifecycle") { opener in
+            let phase = (opener as? String) ?? ""
+            observedPhases.append(phase)
+            if phase == "active" {
+                let current = try FaberSermo.open("apple:ws/state", opener: "stream").readText()
+                if current == "closed" || current == "none" {
+                    _ = try FaberSermo.open(
+                        "apple:ws/connect",
+                        opener: ["stream", "wss://example.invalid/ws", "", "@test/ws:msg", "@test/ws:state"]
+                    ).readBool()
+                }
+            }
+            return nil
+        }
+
+        XCTAssertTrue(try FaberSermo.open(
+            "@faberlang/apple:app/subscribe_lifecycle",
+            opener: ["ws-reconcile", "@test/ws:reconcile_lifecycle"]
+        ).readBool())
+
+        // Initial active sees open socket -> zero reconnects.
+        XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.active))
+        XCTAssertEqual(host.reconnectIDs, [])
+
+        // Simulate OS dropping the socket while suspended in background.
+        XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.background))
+        host.states["stream"] = "closed"
+
+        // Resuming checks apple:ws/state, detects closed, and reconnects once.
+        XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.active))
+        XCTAssertEqual(host.reconnectIDs, ["stream"])
+
+        // Duplicate active is ignored; resuming while already open does not reconnect.
+        XCTAssertFalse(FaberAppleApp.reportLifecyclePhase(.active))
+        XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.background))
+        XCTAssertTrue(FaberAppleApp.reportLifecyclePhase(.active))
+        XCTAssertEqual(host.reconnectIDs, ["stream"])
+        XCTAssertEqual(observedPhases, ["active", "background", "active", "background", "active"])
+
+        XCTAssertTrue(try FaberSermo.open("apple:app/unsubscribe_lifecycle", opener: "ws-reconcile").readBool())
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testMacOSAppDelegatePreservesLaunchTerminateAndForwardsLifecycle() {
+        var trace: [String] = []
+        FaberSermo.registerRoute("@test/mac:launch") { _ in
+            trace.append("launch")
+            return nil
+        }
+        FaberSermo.registerRoute("@test/mac:terminate") { _ in
+            trace.append("terminate")
+            return nil
+        }
+        FaberSermo.registerRoute("@test/mac:lifecycle") { opener in
+            trace.append("lc:\((opener as? String) ?? "")")
+            return nil
+        }
+
+        XCTAssertTrue(FaberAppleApp.subscribeLifecycle(name: "mac-test", callbackRoute: "@test/mac:lifecycle"))
+        let delegate = FaberAppleAppDelegate(
+            launchRoute: "@test/mac:launch",
+            terminateRoute: "@test/mac:terminate"
+        )
+        let dummy = Notification(name: Notification.Name("org.faberlang.test"))
+
+        delegate.applicationDidFinishLaunching(dummy)
+        delegate.applicationDidBecomeActive(dummy)
+        delegate.applicationDidBecomeActive(dummy) // duplicate ignored
+        delegate.applicationDidResignActive(dummy)
+        delegate.applicationDidHide(dummy)
+        delegate.applicationDidBecomeActive(dummy)
+        delegate.applicationWillTerminate(dummy)
+
+        XCTAssertEqual(trace, [
+            "launch",
+            "lc:active",
+            "lc:inactive",
+            "lc:background",
+            "lc:active",
+            "terminate",
+        ])
+    }
+    #endif
 }

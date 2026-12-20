@@ -402,6 +402,20 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleApp.notifyUI(topic: topic)
     }
 
+    open func apple_app_subscribe_lifecycle(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:app/subscribe_lifecycle expects [name, callbackRoute]"
+            )
+        }
+        return FaberAppleApp.subscribeLifecycle(name: args[0], callbackRoute: args[1])
+    }
+
+    open func apple_app_unsubscribe_lifecycle(_ name: String) throws -> Bool {
+        FaberAppleApp.unsubscribeLifecycle(name: name)
+    }
+
     // MARK: - apple:notify/*
 
     open func apple_notify_request_auth(_ callbackRoute: String) throws {
@@ -875,6 +889,12 @@ open class FaberAppleHost: @unchecked Sendable {
             let topic: String = try FaberSermo.decodeOptionalOpener(opener, as: String.self, route: route) ?? ""
             try apple_app_notify_ui(topic)
             return nil
+        case "apple:app/subscribe_lifecycle":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_app_subscribe_lifecycle(args)
+        case "apple:app/unsubscribe_lifecycle":
+            let name: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_app_unsubscribe_lifecycle(name)
         case "apple:notify/request_auth":
             let cb: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             try apple_notify_request_auth(cb)
