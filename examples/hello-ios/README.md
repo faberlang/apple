@@ -1,6 +1,6 @@
 # hello-ios
 
-A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/apple.fab`, `src/main.fab`) paired with a minimal Swift 6 XcodeGen iOS app shell (`host/project.yml`, `host/HelloIOSApp.swift`). Interactive store and event wiring and Simulator orchestration follow separately.
+A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/apple.fab`, `src/main.fab`) paired with a thin Swift 6 XcodeGen iOS app shell (`host/project.yml`, `host/HelloIOSStore.swift`, `host/HelloIOSApp.swift`).
 
 ## Record Format
 
@@ -30,6 +30,26 @@ A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `sr
 - **App-owned storage:** resolves `<app_support_dir>/org.faberlang.hello-ios/notes.v1`; empty or failed base directory calls enter the protected `error` state without reading or writing.
 - **Registered tick answer:** `answer 'app:tick'` (`@faberlang/hello-ios:tick`) runs `lifecycle.apply_tick` in Faber, rejects stale/paused/wrong-name callbacks with zero UI invalidations, persists accepted ticks, and notifies Swift via `apple:app/notify_ui("tick")`.
 - **Swift-facing session operations:** `load_session`, `bootstrap_app`, `reload_session`, `session_phase`, `session_add_note`, `session_edit_note`, `session_delete_note`, `session_save`, and `session_snapshot`.
+
+## SwiftUI Host Shell & Accessibility Identifiers
+
+- **One-time process bootstrap (`host/HelloIOSStore.swift`):** `HelloIOSProcessBootstrap.shared` installs `faberInstallRoutes()` and `installFaberHost(FaberAppleHost(logSubsystem: APP_STORAGE_DIR))` strictly once per process before callbacks. Production code never calls `FaberSermo.reset()` or `removeAllUIInvalidationObservers()`.
+- **Shared `@MainActor @Observable` store (`HelloIOSStore.shared`):** projects `session_snapshot(session:)` directly with no Swift-side storage or timer decisions. Registers a single token via `FaberAppleEvents.addUIInvalidationObserver` and removes only its own token on explicit `teardown()` (or deallocation).
+- **Single app-level `scenePhase` observer (`host/HelloIOSApp.swift`):** attaches `.onChange(of: scenePhase, initial: true)` once on `WindowGroup`, forwarding real initial and updated phases to `store.handleScenePhase(_:)`.
+
+| Control / Label | Accessibility Identifier |
+| --- | --- |
+| Current scene phase | `lifecycle.phase` |
+| Live heartbeat tick count | `lifecycle.tickCount` |
+| Timer status & active timer name | `lifecycle.timerStatus` |
+| Load state | `store.loadState` |
+| Save acknowledgement / dirty summary | `store.saveStatus` |
+| Current / saved revision / dirty / count | `store.revision`, `store.lastSavedRevision`, `store.dirtyState`, `store.noteCount` |
+| Storage path | `store.storagePath` |
+| Protected-load / save / host errors | `error.protectedLoad`, `error.save`, `error.host` |
+| Save / Add Note / Reload buttons | `action.save`, `action.addNote`, `action.reload` |
+| Empty state | `notes.empty` |
+| Per-note row, title, body, delete | `notes.row.<id>`, `notes.title.<id>`, `notes.body.<id>`, `notes.delete.<id>` |
 
 ## Fast Loop
 

@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EXAMPLE="$ROOT/examples/hello-ios"
 HARNESS="$EXAMPLE/verify/HelloIOSHostTest.swift"
+HOST_STORE="$EXAMPLE/host/HelloIOSStore.swift"
 KEEP_TEMP=0
 
 while [[ $# -gt 0 ]]; do
@@ -69,6 +70,7 @@ if [[ ! -s "$GENERATED" ]]; then
     exit 1
 fi
 
+cp "$HOST_STORE" "$SRC_DIR/HelloIOSStore.swift"
 cp "$HARNESS" "$SRC_DIR/HelloIOSHostTest.swift"
 
 PKG_ID="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')"
