@@ -81,6 +81,230 @@ public struct FaberAppleKeychainQueryResponse: Equatable, Sendable {
     }
 }
 
+/// Structured JSON callback envelope dispatched via `FaberAppleEvents` for
+/// `apple:keychain/get_checked` and `apple:keychain/exists_checked`.
+///
+/// Lossless encoding guarantees:
+/// - `get` + `.ok(secret)` sets `status: "ok"` and `value: secret` (including `""`).
+/// - `get` + `.missing` sets `status: "missing"` and omits `value`.
+/// - `exists` + `.exists` sets `status: "ok"` and `exists: true`.
+/// - `exists` + `.missing` sets `status: "missing"` and `exists: false`.
+/// - `.error(err)` sets `status: "error"`, `error_kind`, optional `os_status`, and non-secret `error`,
+///   and always omits `value` and `exists`.
+public struct FaberAppleKeychainLookupResponse: Codable, Sendable, Equatable {
+    public let id: String
+    public let operation: String
+    public let status: String
+    public let value: String?
+    public let exists: Bool?
+    public let errorKind: String?
+    public let osStatus: Int32?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case operation
+        case status
+        case value
+        case exists
+        case errorKind = "error_kind"
+        case osStatus = "os_status"
+        case error
+    }
+
+    public init(
+        id: String,
+        operation: String,
+        status: String,
+        value: String? = nil,
+        exists: Bool? = nil,
+        errorKind: String? = nil,
+        osStatus: Int32? = nil,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.operation = operation
+        self.status = status
+        self.value = value
+        self.exists = exists
+        self.errorKind = errorKind
+        self.osStatus = osStatus
+        self.error = error
+    }
+
+    public static func read(id: String, result: FaberAppleKeychainReadResult) -> FaberAppleKeychainLookupResponse {
+        switch result {
+        case .ok(let secret):
+            return FaberAppleKeychainLookupResponse(
+                id: id,
+                operation: "get",
+                status: "ok",
+                value: secret
+            )
+        case .missing:
+            return FaberAppleKeychainLookupResponse(
+                id: id,
+                operation: "get",
+                status: "missing"
+            )
+        case .error(let err):
+            return FaberAppleKeychainLookupResponse(
+                id: id,
+                operation: "get",
+                status: "error",
+                errorKind: err.kind.rawValue,
+                osStatus: err.status,
+                error: err.message
+            )
+        }
+    }
+
+    public static func exists(id: String, result: FaberAppleKeychainExistsResult) -> FaberAppleKeychainLookupResponse {
+        switch result {
+        case .exists:
+            return FaberAppleKeychainLookupResponse(
+                id: id,
+                operation: "exists",
+                status: "ok",
+                exists: true
+            )
+        case .missing:
+            return FaberAppleKeychainLookupResponse(
+                id: id,
+                operation: "exists",
+                status: "missing",
+                exists: false
+            )
+        case .error(let err):
+            return FaberAppleKeychainLookupResponse(
+                id: id,
+                operation: "exists",
+                status: "error",
+                errorKind: err.kind.rawValue,
+                osStatus: err.status,
+                error: err.message
+            )
+        }
+    }
+}
+
+/// Thread-safe coordinator guaranteeing per-request identity, exact-once callback delivery,
+/// and teardown/late-event suppression for checked async Keychain lookups.
+final class FaberAppleKeychainDispatcher: @unchecked Sendable {
+    typealias DeliverySink = @Sendable (
+        _ route: String,
+        _ payload: String,
+        _ shouldDeliver: @escaping @Sendable () -> Bool
+    ) -> Void
+
+    private let lock = NSLock()
+    private var activeTokens: Set<UUID> = []
+    private let deliver: DeliverySink
+
+    init(
+        deliver: @escaping DeliverySink = { route, payload, shouldDeliver in
+            FaberAppleEvents.dispatch(
+                route: route,
+                payload: payload,
+                logCategory: "keychain",
+                shouldDeliver: shouldDeliver
+            )
+        }
+    ) {
+        self.deliver = deliver
+    }
+
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTokens.count
+    }
+
+    func reset() {
+        lock.lock()
+        activeTokens.removeAll()
+        lock.unlock()
+    }
+
+    func enqueueRead(
+        id rawID: String,
+        service: String,
+        account: String,
+        callbackRoute rawRoute: String,
+        executor: FaberAppleKeychain.QueryExecutor? = nil
+    ) -> Bool {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let route = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !route.isEmpty else {
+            return false
+        }
+
+        let token = registerToken()
+        FaberAppleKeychain.getChecked(
+            service: service,
+            account: account,
+            executor: executor
+        ) { [weak self] result in
+            guard let self, self.isActive(token) else { return }
+            let envelope = FaberAppleKeychainLookupResponse.read(id: id, result: result)
+            let payload = FaberAppleKeychain.encodeLookupResponse(envelope)
+            self.deliver(route, payload) { [weak self] in
+                self?.claim(token) ?? false
+            }
+        }
+        return true
+    }
+
+    func enqueueExists(
+        id rawID: String,
+        service: String,
+        account: String,
+        callbackRoute rawRoute: String,
+        executor: FaberAppleKeychain.QueryExecutor? = nil
+    ) -> Bool {
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let route = rawRoute.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !route.isEmpty else {
+            return false
+        }
+
+        let token = registerToken()
+        FaberAppleKeychain.existsChecked(
+            service: service,
+            account: account,
+            executor: executor
+        ) { [weak self] result in
+            guard let self, self.isActive(token) else { return }
+            let envelope = FaberAppleKeychainLookupResponse.exists(id: id, result: result)
+            let payload = FaberAppleKeychain.encodeLookupResponse(envelope)
+            self.deliver(route, payload) { [weak self] in
+                self?.claim(token) ?? false
+            }
+        }
+        return true
+    }
+
+    private func registerToken() -> UUID {
+        let token = UUID()
+        lock.lock()
+        activeTokens.insert(token)
+        lock.unlock()
+        return token
+    }
+
+    private func isActive(_ token: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTokens.contains(token)
+    }
+
+    private func claim(_ token: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeTokens.remove(token) != nil
+    }
+}
+
 /// Cross-Apple encrypted Keychain secret storage (`Security.framework`) backing `apple:keychain/*` routes.
 ///
 /// Never logs secret values and never performs destructive recovery on lookup errors.
@@ -93,6 +317,8 @@ public enum FaberAppleKeychain {
         _ query: [String: Any],
         _ expectsData: Bool
     ) -> FaberAppleKeychainQueryResponse
+
+    private static let dispatcher = FaberAppleKeychainDispatcher()
 
     private static let workerQueue = DispatchQueue(
         label: "org.faberlang.apple.keychain.worker",
@@ -247,6 +473,97 @@ public enum FaberAppleKeychain {
         }
     }
 
+    /// Encode a `FaberAppleKeychainLookupResponse` as a deterministic, lossless JSON string.
+    ///
+    /// Never leaks secret payloads when encoding error envelopes.
+    public static func encodeLookupResponse(_ response: FaberAppleKeychainLookupResponse) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        if let data = try? encoder.encode(response),
+           let json = String(data: data, encoding: .utf8)
+        {
+            return json
+        }
+        let fallback = FaberAppleKeychainLookupResponse(
+            id: response.id,
+            operation: response.operation,
+            status: "error",
+            errorKind: FaberAppleKeychainErrorKind.invalidData.rawValue,
+            error: "failed to encode keychain response"
+        )
+        if let data = try? encoder.encode(fallback),
+           let json = String(data: data, encoding: .utf8)
+        {
+            return json
+        }
+        return "{\"error\":\"failed to encode keychain response\",\"error_kind\":\"invalid_data\",\"status\":\"error\"}"
+    }
+
+    /// Decode a deterministic JSON callback payload produced by `encodeLookupResponse(_:)`.
+    public static func decodeLookupResponse(_ json: String) -> FaberAppleKeychainLookupResponse? {
+        guard let data = json.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(FaberAppleKeychainLookupResponse.self, from: data)
+    }
+
+    /// Enqueue a checked Keychain value lookup on the concurrent worker queue and deliver
+    /// its lossless JSON envelope to `callbackRoute` serially on `@MainActor` via `FaberAppleEvents`.
+    ///
+    /// Returns `false` synchronously without scheduling work if `id` or `callbackRoute` is blank.
+    /// Empty or whitespace `service`/`account` values are accepted and delivered asynchronously as
+    /// `status: "error"`, `error_kind: "invalid_query"`.
+    @discardableResult
+    public static func getChecked(
+        id: String,
+        service: String,
+        account: String,
+        callbackRoute: String,
+        executor: QueryExecutor? = nil
+    ) -> Bool {
+        dispatcher.enqueueRead(
+            id: id,
+            service: service,
+            account: account,
+            callbackRoute: callbackRoute,
+            executor: executor
+        )
+    }
+
+    /// Enqueue a checked Keychain existence lookup on the concurrent worker queue and deliver
+    /// its lossless JSON envelope to `callbackRoute` serially on `@MainActor` via `FaberAppleEvents`.
+    ///
+    /// Never requests or decodes the secret payload.
+    /// Returns `false` synchronously without scheduling work if `id` or `callbackRoute` is blank.
+    /// Empty or whitespace `service`/`account` values are accepted and delivered asynchronously as
+    /// `status: "error"`, `error_kind: "invalid_query"`.
+    @discardableResult
+    public static func existsChecked(
+        id: String,
+        service: String,
+        account: String,
+        callbackRoute: String,
+        executor: QueryExecutor? = nil
+    ) -> Bool {
+        dispatcher.enqueueExists(
+            id: id,
+            service: service,
+            account: account,
+            callbackRoute: callbackRoute,
+            executor: executor
+        )
+    }
+
+    /// Drop any in-flight or queued checked Keychain lookup callbacks so late replies cannot fire
+    /// after teardown, sign-out, or between tests.
+    public static func resetPendingLookups() {
+        dispatcher.reset()
+    }
+
+    static var pendingLookupCount: Int {
+        dispatcher.pendingCount
+    }
+
     private static func resolveExecutor(_ injected: QueryExecutor?) -> QueryExecutor? {
         if let injected {
             return injected
@@ -359,8 +676,17 @@ public enum FaberAppleKeychain {
     }
     #endif
 
-    /// Read a UTF-8 secret from the Keychain, returning `""` if not found or unavailable.
+    /// Read a UTF-8 secret synchronously from the Keychain, returning `""` if not found, locked, or unavailable.
+    ///
+    /// Deprecated for blocking UI / main-actor use: use `getChecked(id:service:account:callbackRoute:)`
+    /// or `getChecked(service:account:)` off the main actor instead so empty values, absence, and errors
+    /// stay distinct without stalling the UI thread.
+    @available(*, deprecated, message: "Blocking and lossy; use getChecked(id:service:account:callbackRoute:) or getChecked(service:account:) off the main actor.")
     public static func get(service: String, account: String) -> String {
+        getLegacySync(service: service, account: account)
+    }
+
+    static func getLegacySync(service: String, account: String) -> String {
         #if canImport(Security)
         guard var query = baseQuery(service: service, account: account) else {
             return ""
@@ -424,8 +750,17 @@ public enum FaberAppleKeychain {
         #endif
     }
 
-    /// Check whether a secret exists in the Keychain without reading its payload.
+    /// Check synchronously whether a secret exists in the Keychain without reading its payload.
+    ///
+    /// Deprecated for blocking UI / main-actor use: use `existsChecked(id:service:account:callbackRoute:)`
+    /// or `existsChecked(service:account:)` off the main actor instead so absence and errors stay distinct
+    /// without stalling the UI thread.
+    @available(*, deprecated, message: "Blocking and lossy; use existsChecked(id:service:account:callbackRoute:) or existsChecked(service:account:) off the main actor.")
     public static func exists(service: String, account: String) -> Bool {
+        existsLegacySync(service: service, account: account)
+    }
+
+    static func existsLegacySync(service: String, account: String) -> Bool {
         #if canImport(Security)
         guard var query = baseQuery(service: service, account: account) else {
             return false

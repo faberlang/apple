@@ -4,15 +4,35 @@ locale = "en"
 +++ faber
 # Apple Keychain secret storage (`apple:keychain/*`) backed by Security.framework,
 # implemented by `FaberAppleHost` / `FaberAppleKeychain`.
+#
+# Prefer `get_checked` and `exists_checked` for UI and main-actor callers: they run on
+# the background worker queue and deliver a lossless JSON envelope
+# (`{"id":...,"operation":"get"|"exists","status":"ok"|"missing"|"error",...}`)
+# serially on the main actor via `FaberAppleEvents`. Never log secret payloads.
+#
+# Synchronous `get` and `exists` are preserved for source compatibility but are
+# deprecated for blocking UI / main-actor use because they stall the caller thread
+# and collapse empty values, absence, and errors into `""` / `false`.
 
 answer 'apple:keychain/get' (list<string> args) external → string
+answer 'apple:keychain/get_checked' (list<string> args) external → bool
 answer 'apple:keychain/set' (list<string> args) external → bool
 answer 'apple:keychain/delete' (list<string> args) external → bool
 answer 'apple:keychain/exists' (list<string> args) external → bool
+answer 'apple:keychain/exists_checked' (list<string> args) external → bool
 
+# Deprecated for blocking UI / main-actor use; use `get_checked` instead.
 @ public
+@ faber deprecated { note = "blocking and lossy; use get_checked off the main actor instead" }
 fn get(string service, string account) → string {
     return call 'apple:keychain/get' ([service, account]) ⊥ ""
+}
+
+# Start a checked asynchronous value lookup. Returns `false` synchronously when the host
+# is unavailable or when `id` / `callback_route` is empty/whitespace.
+@ public
+fn get_checked(string id, string service, string account, string callback_route) → bool {
+    return call 'apple:keychain/get_checked' ([id, service, account, callback_route]) ⊥ false
 }
 
 @ public
@@ -25,7 +45,17 @@ fn delete(string service, string account) → bool {
     return call 'apple:keychain/delete' ([service, account]) ⊥ false
 }
 
+# Deprecated for blocking UI / main-actor use; use `exists_checked` instead.
 @ public
+@ faber deprecated { note = "blocking and lossy; use exists_checked off the main actor instead" }
 fn exists(string service, string account) → bool {
     return call 'apple:keychain/exists' ([service, account]) ⊥ false
+}
+
+# Start a checked asynchronous existence lookup without requesting the secret payload.
+# Returns `false` synchronously when the host is unavailable or when `id` / `callback_route`
+# is empty/whitespace.
+@ public
+fn exists_checked(string id, string service, string account, string callback_route) → bool {
+    return call 'apple:keychain/exists_checked' ([id, service, account, callback_route]) ⊥ false
 }

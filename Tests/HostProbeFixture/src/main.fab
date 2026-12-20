@@ -60,3 +60,27 @@ answer 'probe:share' (list<string> args) → string {
     }
     return probe_share(args[0], args[1], args[2], args[3], args[4])
 }
+
+@ public
+fn probe_keychain_get_checked(string id, string service, string account, string callback_route) → bool {
+    return apple.keychain_get_checked(id, service, account, callback_route)
+}
+
+answer 'probe:keychain_get_checked' (list<string> args) → bool {
+    if args.length() ≺ 4 {
+        return false
+    }
+    return probe_keychain_get_checked(args[0], args[1], args[2], args[3])
+}
+
+@ public
+fn probe_keychain_exists_checked(string id, string service, string account, string callback_route) → bool {
+    return apple.keychain_exists_checked(id, service, account, callback_route)
+}
+
+answer 'probe:keychain_exists_checked' (list<string> args) → bool {
+    if args.length() ≺ 4 {
+        return false
+    }
+    return probe_keychain_exists_checked(args[0], args[1], args[2], args[3])
+}

@@ -169,6 +169,11 @@ open class FaberAppleHost: @unchecked Sendable {
 
     // MARK: - apple:keychain/*
 
+    /// Legacy synchronous Keychain read (`apple:keychain/get`).
+    ///
+    /// Deprecated for blocking UI / main-actor use: prefer `apple:keychain/get_checked`
+    /// (`apple_keychain_get_checked(_:)`) so the UI never blocks and empty values, absence,
+    /// and errors remain distinct. Preserved for source compatibility.
     open func apple_keychain_get(_ args: [String]) throws -> String {
         guard args.count >= 2 else {
             throw FaberSermoFault(
@@ -176,7 +181,22 @@ open class FaberAppleHost: @unchecked Sendable {
                 message: "apple:keychain/get expects [service, account]"
             )
         }
-        return FaberAppleKeychain.get(service: args[0], account: args[1])
+        return FaberAppleKeychain.getLegacySync(service: args[0], account: args[1])
+    }
+
+    open func apple_keychain_get_checked(_ args: [String]) throws -> Bool {
+        guard args.count >= 4 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:keychain/get_checked expects [id, service, account, callbackRoute]"
+            )
+        }
+        return FaberAppleKeychain.getChecked(
+            id: args[0],
+            service: args[1],
+            account: args[2],
+            callbackRoute: args[3]
+        )
     }
 
     open func apple_keychain_set(_ args: [String]) throws -> Bool {
@@ -199,6 +219,11 @@ open class FaberAppleHost: @unchecked Sendable {
         return FaberAppleKeychain.delete(service: args[0], account: args[1])
     }
 
+    /// Legacy synchronous Keychain existence check (`apple:keychain/exists`).
+    ///
+    /// Deprecated for blocking UI / main-actor use: prefer `apple:keychain/exists_checked`
+    /// (`apple_keychain_exists_checked(_:)`) so the UI never blocks and absence and errors
+    /// remain distinct. Preserved for source compatibility.
     open func apple_keychain_exists(_ args: [String]) throws -> Bool {
         guard args.count >= 2 else {
             throw FaberSermoFault(
@@ -206,7 +231,22 @@ open class FaberAppleHost: @unchecked Sendable {
                 message: "apple:keychain/exists expects [service, account]"
             )
         }
-        return FaberAppleKeychain.exists(service: args[0], account: args[1])
+        return FaberAppleKeychain.existsLegacySync(service: args[0], account: args[1])
+    }
+
+    open func apple_keychain_exists_checked(_ args: [String]) throws -> Bool {
+        guard args.count >= 4 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:keychain/exists_checked expects [id, service, account, callbackRoute]"
+            )
+        }
+        return FaberAppleKeychain.existsChecked(
+            id: args[0],
+            service: args[1],
+            account: args[2],
+            callbackRoute: args[3]
+        )
     }
 
     // MARK: - apple:clipboard/*
@@ -822,6 +862,9 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:keychain/get":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_keychain_get(args)
+        case "apple:keychain/get_checked":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_keychain_get_checked(args)
         case "apple:keychain/set":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_keychain_set(args)
@@ -831,6 +874,9 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:keychain/exists":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_keychain_exists(args)
+        case "apple:keychain/exists_checked":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_keychain_exists_checked(args)
         case "apple:clipboard/get_text":
             return try apple_clipboard_get_text()
         case "apple:clipboard/set_text":
