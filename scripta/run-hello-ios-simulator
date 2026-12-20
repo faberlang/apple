@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Build, install, launch, and relaunch hello-ios on a selected iOS 18+ Simulator.
+
+Uses `scripta/select-ios-simulator` to pick one eligible simulator by UDID and
+reuses that exact UDID for boot readiness, build destination, install, launch,
+and diagnostics. Never erases devices and never falls back to an arbitrary
+booted target.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import plistlib
+import re
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_BUNDLE_ID = "org.faberlang.hello-ios"
+ISOLATED_BUNDLE_ID = "org.faberlang.hello-ios.verify"
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+LAUNCH_PID_RE = re.compile(r"^([^:\s]+):\s*(\d+)\s*$")
+
+
+class LaunchError(RuntimeError):
+    """Expected simulator boot, build, install, or launch failure."""
+
+
+def parse_positive_timeout(raw: str, flag: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {flag} value {raw!r}: expected positive number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"invalid {flag} value {raw!r}: expected positive finite number of seconds")
+    return value
+
+
+def validate_bundle_id(bundle_id: str) -> str:
+    cleaned = bundle_id.strip()
+    if not BUNDLE_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid --bundle-id {bundle_id!r} (expected reverse-DNS identifier such as {DEFAULT_BUNDLE_ID})"
+        )
+    return cleaned
+
+
+def run_bounded(
+    cmd: List[str],
+    *,
+    timeout: float,
+    capture_output: bool = True,
+    stream_to_stderr: bool = False,
+    env: Optional[Dict[str, str]] = None,
+    label: str = "",
+) -> subprocess.CompletedProcess[str]:
+    desc = label or " ".join(cmd)
+    if stream_to_stderr:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=sys.stderr,
+            stderr=sys.stderr,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+            raise LaunchError(f"timed out after {timeout:g}s waiting for {desc}") from exc
+        return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr="")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.PIPE if capture_output else None,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise LaunchError(f"timed out after {timeout:g}s waiting for {desc}") from exc
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout or "", stderr=stderr or "")
+
+
+def select_device(
+    selector_script: Path,
+    *,
+    udid: Optional[str],
+    min_ios: str,
+    device_family: Optional[str],
+    simctl_timeout: float,
+) -> Dict[str, Any]:
+    cmd = [
+        sys.executable,
+        str(selector_script),
+        "--min-ios",
+        min_ios,
+        "--simctl-timeout",
+        f"{simctl_timeout:g}",
+        "--format",
+        "json",
+    ]
+    if udid is not None:
+        cmd.extend(["--udid", udid])
+    if device_family is not None:
+        cmd.extend(["--device-family", device_family])
+
+    proc = run_bounded(cmd, timeout=simctl_timeout + 10.0, label="simulator selector")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise LaunchError(detail or f"simulator selection failed with exit code {proc.returncode}")
+
+    try:
+        device = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise LaunchError(f"simulator selector returned invalid JSON: {exc}") from exc
+    if not isinstance(device, dict) or not device.get("udid"):
+        raise LaunchError("simulator selector output missing required 'udid' field")
+    return device
+
+
+def format_cmd_failure(cmd: List[str], proc: subprocess.CompletedProcess[str]) -> str:
+    detail = (proc.stderr or proc.stdout).strip()
+    suffix = f": {detail}" if detail else ""
+    return f"`{' '.join(cmd)}` failed with exit code {proc.returncode}{suffix}"
+
+
+def ensure_simulator_booted(
+    udid: str,
+    state_before: str,
+    *,
+    boot_timeout: float,
+    cmd_timeout: float,
+    log_fn: Any,
+) -> None:
+    if state_before != "Booted":
+        log_fn(f"==> Booting simulator {udid} (initial state: {state_before or 'unknown'})")
+        boot_cmd = ["xcrun", "simctl", "boot", udid]
+        proc = run_bounded(boot_cmd, timeout=min(boot_timeout, cmd_timeout), label="simctl boot")
+        if proc.returncode != 0:
+            combined = f"{proc.stdout}\n{proc.stderr}"
+            # Handle harmless race when the simulator finished booting between list and boot.
+            if "current state: Booted" not in combined:
+                raise LaunchError(format_cmd_failure(boot_cmd, proc))
+
+    log_fn(f"==> Waiting for boot readiness on {udid} (timeout: {boot_timeout:g}s)")
+    status_cmd = ["xcrun", "simctl", "bootstatus", udid, "-b"]
+    proc = run_bounded(status_cmd, timeout=boot_timeout, label="simctl bootstatus")
+    if proc.returncode != 0:
+        raise LaunchError(format_cmd_failure(status_cmd, proc))
+
+
+def verify_app_bundle_id(app_path: Path, expected_bundle_id: str) -> str:
+    info_plist = app_path / "Info.plist"
+    if not info_plist.is_file():
+        raise LaunchError(f"built app is missing Info.plist: {info_plist}")
+    try:
+        with info_plist.open("rb") as handle:
+            info = plistlib.load(handle)
+    except Exception as exc:
+        raise LaunchError(f"failed to parse Info.plist at {info_plist}: {exc}") from exc
+
+    actual = info.get("CFBundleIdentifier")
+    if not isinstance(actual, str) or not actual.strip():
+        raise LaunchError(f"Info.plist is missing CFBundleIdentifier: {info_plist}")
+    actual = actual.strip()
+    if actual != expected_bundle_id:
+        raise LaunchError(
+            f"built app CFBundleIdentifier {actual!r} does not match expected bundle ID {expected_bundle_id!r}"
+        )
+    return actual
+
+
+def get_app_container(
+    udid: str,
+    bundle_id: str,
+    container_type: str,
+    *,
+    cmd_timeout: float,
+) -> str:
+    cmd = ["xcrun", "simctl", "get_app_container", udid, bundle_id, container_type]
+    proc = run_bounded(cmd, timeout=cmd_timeout, label=f"simctl get_app_container ({container_type})")
+    if proc.returncode != 0:
+        raise LaunchError(format_cmd_failure(cmd, proc))
+    path = proc.stdout.strip()
+    if not path:
+        raise LaunchError(f"`{' '.join(cmd)}` returned an empty path")
+    return path
+
+
+def is_not_running_terminate_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    combined = f"{proc.stdout}\n{proc.stderr}".lower()
+    markers = (
+        "found nothing to terminate",
+        "no such process",
+        "application is not running",
+        "not running",
+    )
+    return proc.returncode == 3 or any(marker in combined for marker in markers)
+
+
+def terminate_if_running(udid: str, bundle_id: str, *, cmd_timeout: float) -> None:
+    cmd = ["xcrun", "simctl", "terminate", udid, bundle_id]
+    proc = run_bounded(cmd, timeout=cmd_timeout, label="simctl terminate")
+    if proc.returncode != 0 and not is_not_running_terminate_error(proc):
+        raise LaunchError(format_cmd_failure(cmd, proc))
+
+
+def launch_app(udid: str, bundle_id: str, *, cmd_timeout: float) -> int:
+    cmd = ["xcrun", "simctl", "launch", udid, bundle_id]
+    proc = run_bounded(cmd, timeout=cmd_timeout, label="simctl launch")
+    if proc.returncode != 0:
+        raise LaunchError(format_cmd_failure(cmd, proc))
+
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise LaunchError(f"simctl launch produced no PID output for {bundle_id} on {udid}")
+    match = LAUNCH_PID_RE.match(lines[-1])
+    if not match or match.group(1) != bundle_id:
+        raise LaunchError(
+            f"unexpected simctl launch output for {bundle_id} on {udid}: {lines[-1]!r}"
+        )
+    return int(match.group(2))
+
+
+def run_build(
+    build_script: Path,
+    *,
+    udid: str,
+    bundle_id: str,
+    configuration: str,
+    derived_data: Path,
+    build_timeout: float,
+    json_mode: bool,
+    log_fn: Any,
+) -> Path:
+    destination = f"platform=iOS Simulator,id={udid}"
+    cmd = [
+        str(build_script),
+        "--target",
+        "simulator",
+        "--configuration",
+        configuration,
+        "--destination",
+        destination,
+        "--bundle-id",
+        bundle_id,
+        "--derived-data",
+        str(derived_data),
+    ]
+    log_fn(f"==> Building hello-ios for destination '{destination}' (bundle: {bundle_id})")
+    if json_mode:
+        proc = run_bounded(cmd, timeout=build_timeout, capture_output=True, label="build-hello-ios")
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            tail = "\n".join(detail.splitlines()[-40:]) if detail else ""
+            suffix = f":\n{tail}" if tail else ""
+            raise LaunchError(f"build failed with exit code {proc.returncode}{suffix}")
+    else:
+        proc = run_bounded(cmd, timeout=build_timeout, stream_to_stderr=True, label="build-hello-ios")
+        if proc.returncode != 0:
+            raise LaunchError(f"build failed with exit code {proc.returncode}")
+
+    app_path = derived_data / "Build" / "Products" / f"{configuration}-iphonesimulator" / "HelloIOS.app"
+    if not app_path.is_dir():
+        raise LaunchError(f"expected simulator .app bundle not found after build: {app_path}")
+    verify_app_bundle_id(app_path, bundle_id)
+    return app_path
+
+
+def install_app(udid: str, app_path: Path, *, cmd_timeout: float, log_fn: Any) -> None:
+    log_fn(f"==> Installing {app_path} on {udid}")
+    cmd = ["xcrun", "simctl", "install", udid, str(app_path)]
+    proc = run_bounded(cmd, timeout=cmd_timeout, label="simctl install")
+    if proc.returncode != 0:
+        raise LaunchError(format_cmd_failure(cmd, proc))
+
+
+def format_text_report(report: Dict[str, Any]) -> str:
+    lines = [
+        f"Mode:               {report['mode']}",
+        f"UDID:               {report['udid']}",
+        f"Device:             {report['name']}",
+        f"Runtime:            {report['runtime']} (iOS {report['ios_version']})",
+        f"Selection reason:   {report['selection_reason']}",
+        f"Initial state:      {report['state_before']}",
+        f"Bundle ID:          {report['bundle_id']}",
+    ]
+    if report.get("built_app_path"):
+        lines.append(f"Built app path:     {report['built_app_path']}")
+    lines.append(f"App path:           {report['app_path']}")
+    lines.append(f"Data container:     {report['data_container']}")
+    if "container_retained" in report:
+        lines.append(f"Container retained: {'yes' if report['container_retained'] else 'no'}")
+    lines.append(f"PID:                {report['pid']}")
+    return "\n".join(lines)
+
+
+def build_parser(root: Path) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="run-hello-ios-simulator",
+        description=(
+            "Select an available iOS 18+ simulator by UDID, ensure it is booted, "
+            "build/install/launch examples/hello-ios (or relaunch retaining its data "
+            "container), and print diagnostic details."
+        ),
+    )
+    parser.add_argument(
+        "--udid",
+        help="Validate and target this explicit simulator UDID (never falls back)",
+    )
+    parser.add_argument(
+        "--min-ios",
+        default="18.0",
+        help="Minimum numeric iOS runtime version (default: 18.0)",
+    )
+    parser.add_argument(
+        "--device-family",
+        choices=("iphone", "ipad", "any"),
+        default=None,
+        help="Device family filter for automatic selection (default: iphone)",
+    )
+    parser.add_argument(
+        "--bundle-id",
+        help=f"Override CFBundleIdentifier / PRODUCT_BUNDLE_IDENTIFIER (default: {DEFAULT_BUNDLE_ID})",
+    )
+    parser.add_argument(
+        "--isolated",
+        action="store_true",
+        help=f"Use isolated test bundle ID ({ISOLATED_BUNDLE_ID}) to keep test data separate from user installs",
+    )
+    parser.add_argument(
+        "--relaunch",
+        action="store_true",
+        help="Skip build/install, terminate if running, and relaunch while verifying data container retention",
+    )
+    parser.add_argument(
+        "--configuration",
+        choices=("Debug", "Release"),
+        default="Debug",
+        help="Xcode build configuration (default: Debug)",
+    )
+    parser.add_argument(
+        "--derived-data",
+        default=str(root / "examples" / "hello-ios" / "DerivedData"),
+        help="DerivedData path (default: examples/hello-ios/DerivedData)",
+    )
+    parser.add_argument(
+        "--boot-timeout",
+        default="120",
+        help="Bounded wait in seconds for simulator boot readiness (default: 120)",
+    )
+    parser.add_argument(
+        "--cmd-timeout",
+        default="60",
+        help="Bounded wait in seconds for individual simctl commands (default: 60)",
+    )
+    parser.add_argument(
+        "--build-timeout",
+        default="600",
+        help="Bounded wait in seconds for ./scripta/build-hello-ios (default: 600)",
+    )
+    parser.add_argument(
+        "--simctl-timeout",
+        default="30",
+        help="Bounded wait in seconds for simulator discovery (default: 30)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text)",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    root = Path(__file__).resolve().parent.parent
+    selector_script = root / "scripta" / "select-ios-simulator"
+    build_script = root / "scripta" / "build-hello-ios"
+
+    parser = build_parser(root)
+    args = parser.parse_args(argv)
+
+    if args.isolated and args.bundle_id is not None:
+        print("ERROR: --isolated and --bundle-id are mutually exclusive", file=sys.stderr)
+        return 2
+
+    try:
+        if args.isolated:
+            bundle_id = ISOLATED_BUNDLE_ID
+        elif args.bundle_id is not None:
+            bundle_id = validate_bundle_id(args.bundle_id)
+        else:
+            bundle_id = DEFAULT_BUNDLE_ID
+
+        boot_timeout = parse_positive_timeout(args.boot_timeout, "--boot-timeout")
+        cmd_timeout = parse_positive_timeout(args.cmd_timeout, "--cmd-timeout")
+        build_timeout = parse_positive_timeout(args.build_timeout, "--build-timeout")
+        simctl_timeout = parse_positive_timeout(args.simctl_timeout, "--simctl-timeout")
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    def log_fn(msg: str) -> None:
+        print(msg, file=sys.stderr)
+
+    try:
+        if not selector_script.is_file():
+            raise LaunchError(f"simulator selector script not found: {selector_script}")
+        if not args.relaunch and not build_script.is_file():
+            raise LaunchError(f"build script not found: {build_script}")
+
+        device = select_device(
+            selector_script,
+            udid=args.udid,
+            min_ios=args.min_ios,
+            device_family=args.device_family,
+            simctl_timeout=simctl_timeout,
+        )
+        udid = device["udid"]
+        state_before = device.get("state", "")
+        log_fn(
+            f"==> Selected simulator {device.get('name', '')} ({udid}, "
+            f"iOS {device.get('ios_version', '?')}, state={state_before or 'unknown'}, "
+            f"reason={device.get('selection_reason', 'unknown')})"
+        )
+
+        ensure_simulator_booted(
+            udid,
+            state_before,
+            boot_timeout=boot_timeout,
+            cmd_timeout=cmd_timeout,
+            log_fn=log_fn,
+        )
+
+        report: Dict[str, Any] = {
+            "udid": udid,
+            "name": device.get("name", ""),
+            "runtime": device.get("runtime", ""),
+            "ios_version": device.get("ios_version", ""),
+            "selection_reason": device.get("selection_reason", ""),
+            "state_before": state_before,
+            "bundle_id": bundle_id,
+        }
+
+        if args.relaunch:
+            report["mode"] = "relaunch"
+            try:
+                app_path_before = get_app_container(udid, bundle_id, "app", cmd_timeout=cmd_timeout)
+                data_before = get_app_container(udid, bundle_id, "data", cmd_timeout=cmd_timeout)
+            except LaunchError as exc:
+                raise LaunchError(
+                    f"cannot relaunch {bundle_id} on {udid}: app is not installed ({exc}). "
+                    f"Run without --relaunch first."
+                ) from exc
+
+            log_fn(f"==> Relaunching {bundle_id} on {udid} (retaining container {data_before})")
+            terminate_if_running(udid, bundle_id, cmd_timeout=cmd_timeout)
+            pid = launch_app(udid, bundle_id, cmd_timeout=cmd_timeout)
+            app_path_after = get_app_container(udid, bundle_id, "app", cmd_timeout=cmd_timeout)
+            data_after = get_app_container(udid, bundle_id, "data", cmd_timeout=cmd_timeout)
+            if data_after != data_before:
+                raise LaunchError(
+                    f"data container changed across relaunch for {bundle_id} on {udid}: "
+                    f"before={data_before} after={data_after}"
+                )
+            report["app_path"] = app_path_after or app_path_before
+            report["data_container"] = data_after
+            report["container_retained"] = True
+            report["pid"] = pid
+        else:
+            report["mode"] = "build-install-launch"
+            derived_data = Path(args.derived_data)
+            built_app = run_build(
+                build_script,
+                udid=udid,
+                bundle_id=bundle_id,
+                configuration=args.configuration,
+                derived_data=derived_data,
+                build_timeout=build_timeout,
+                json_mode=(args.format == "json"),
+                log_fn=log_fn,
+            )
+            install_app(udid, built_app, cmd_timeout=cmd_timeout, log_fn=log_fn)
+            terminate_if_running(udid, bundle_id, cmd_timeout=cmd_timeout)
+            log_fn(f"==> Launching {bundle_id} on {udid}")
+            pid = launch_app(udid, bundle_id, cmd_timeout=cmd_timeout)
+            installed_app = get_app_container(udid, bundle_id, "app", cmd_timeout=cmd_timeout)
+            data_container = get_app_container(udid, bundle_id, "data", cmd_timeout=cmd_timeout)
+            report["built_app_path"] = str(built_app)
+            report["app_path"] = installed_app
+            report["data_container"] = data_container
+            report["pid"] = pid
+    except LaunchError as exc:
+        msg = str(exc)
+        if not msg.startswith("ERROR:"):
+            msg = f"ERROR: {msg}"
+        print(msg, file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_text_report(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

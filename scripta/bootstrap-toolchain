@@ -328,6 +328,11 @@ def prepare_isolated_env(
     for passthrough in ("TMPDIR", "LANG", "LC_ALL", "TERM", "DEVELOPER_DIR"):
         if passthrough in os.environ:
             env[passthrough] = os.environ[passthrough]
+    if extra_path is not None:
+        # Tools like xcodegen and xcodebuild require USER/LOGNAME even under isolated HOME.
+        for passthrough in ("USER", "LOGNAME"):
+            if passthrough in os.environ:
+                env[passthrough] = os.environ[passthrough]
     return env, iso_home, iso_bin
 
 
