@@ -189,3 +189,32 @@ fn probe_ios_biometrics_availability() → string {
 answer 'probe:ios_biometrics_availability' () → string {
     return probe_ios_biometrics_availability()
 }
+
+@ public
+fn probe_web_auth_start(
+    string id,
+    string scene_id,
+    string url,
+    string callback_destination,
+    bool prefers_ephemeral,
+    string callback_route
+) → string {
+    return apple.web_auth_start(id, scene_id, url, callback_destination, prefers_ephemeral, callback_route)
+}
+
+answer 'probe:web_auth_start' (list<string> args) → string {
+    if args.length() ≢ 6 {
+        return "rejected\ninvalid_args"
+    }
+    let bool ephemeral ← args[4] ≡ "true" or args[4] ≡ "1" or args[4] ≡ "yes"
+    return probe_web_auth_start(args[0], args[1], args[2], args[3], ephemeral, args[5])
+}
+
+@ public
+fn probe_web_auth_cancel(string id) → string {
+    return apple.web_auth_cancel(id)
+}
+
+answer 'probe:web_auth_cancel' (string id) → string {
+    return probe_web_auth_cancel(id)
+}

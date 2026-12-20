@@ -296,6 +296,12 @@ struct HostProbeCLI {
             verifyIOSBiometricsMatrix(context: context, record: record)
         }
 
+        if selectedCases.contains(where: {
+            $0.name == "apple:ios/web_auth/start" || $0.name == "apple:ios/web_auth/cancel"
+        }) {
+            verifyIOSWebAuthMatrix(context: context, record: record)
+        }
+
         if failed > 0 {
             fputs("Host probe failed: \(failed) failure(s), \(passed) pass(es) across \(selectedCases.count) case(s).\n", stderr)
             exit(1)
@@ -799,6 +805,74 @@ struct HostProbeCLI {
                         },
                         invokeAnswerRoute: {
                             guard let value = try FaberSermo.answer("@faberlang/apple-host-probe:ios_biometrics_availability") as? String else {
+                                throw ProbeError(message: "answer route did not return String")
+                            }
+                            return value
+                        },
+                        readResult: { sermo in
+                            try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:ios/web_auth/start",
+                shortRoute: "apple:ios/web_auth/start",
+                canonicalRoute: "@faberlang/apple:ios/web_auth/start",
+                answerRoute: "@faberlang/apple-host-probe:web_auth_start",
+                wrapperFallback: "rejected\nhost_unavailable",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let args = [
+                        "web-auth-\(UUID().uuidString)",
+                        "scene-main",
+                        "https://idp.example.com/authorize?client_id=probe&state=abc",
+                        "faber-auth://callback",
+                        "true",
+                        "@faberlang/apple-host-probe:web_auth_done",
+                    ]
+                    return RouteProbeExecution(
+                        expected: "rejected\nunsupported",
+                        validOpener: args,
+                        invokeWrapper: {
+                            probe_web_auth_start(
+                                id: args[0],
+                                scene_id: args[1],
+                                url: args[2],
+                                callback_destination: args[3],
+                                prefers_ephemeral: true,
+                                callback_route: args[5]
+                            )
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer("@faberlang/apple-host-probe:web_auth_start", opener: args) as? String else {
+                                throw ProbeError(message: "answer route did not return String")
+                            }
+                            return value
+                        },
+                        readResult: { sermo in
+                            try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:ios/web_auth/cancel",
+                shortRoute: "apple:ios/web_auth/cancel",
+                canonicalRoute: "@faberlang/apple:ios/web_auth/cancel",
+                answerRoute: "@faberlang/apple-host-probe:web_auth_cancel",
+                wrapperFallback: "host_unavailable",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let reqID = "web-auth-cancel-\(UUID().uuidString)"
+                    return RouteProbeExecution(
+                        expected: "unsupported",
+                        validOpener: reqID,
+                        invokeWrapper: {
+                            probe_web_auth_cancel(id: reqID)
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer("@faberlang/apple-host-probe:web_auth_cancel", opener: reqID) as? String else {
                                 throw ProbeError(message: "answer route did not return String")
                             }
                             return value
@@ -2170,6 +2244,143 @@ struct HostProbeCLI {
                 let raw = try FaberSermo.open(route, opener: boxedNil as Any).readText()
                 guard FaberAppleBiometricsAvailability.parse(raw) != nil else {
                     throw ProbeError(message: "boxed nil opener returned invalid payload: \(String(reflecting: raw))")
+                }
+            }
+        }
+    }
+
+    private static func verifyIOSWebAuthMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class CallbackCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let callbackRoute = "@faberlang/apple-host-probe:web_auth_callback"
+        let secret = "probe-secret-token-xyz"
+        let validURL = "https://idp.example.com/authorize?client_id=probe"
+        let startCases: [(label: String, args: [String], expected: String)] = [
+            ("empty-id", ["  ", "scene-1", validURL, "faber-auth", "false", callbackRoute], "rejected\ninvalid_id"),
+            ("empty-scene-id", ["req-1", "   ", validURL, "faber-auth", "false", callbackRoute], "rejected\ninvalid_scene_id"),
+            ("empty-callback", ["req-2", "scene-1", validURL, "faber-auth", "false", "  "], "rejected\ninvalid_callback_route"),
+            ("http-url", ["req-3", "scene-1", "http://idp.example.com/auth?secret=\(secret)", "faber-auth", "false", callbackRoute], "rejected\ninvalid_url"),
+            ("file-url", ["req-4", "scene-1", "file:///etc/passwd", "faber-auth", "false", callbackRoute], "rejected\ninvalid_url"),
+            ("bad-url", ["req-5", "scene-1", "not a url \(secret)", "faber-auth", "false", callbackRoute], "rejected\ninvalid_url"),
+            ("hostless-url", ["req-6", "scene-1", "https://?secret=\(secret)", "faber-auth", "false", callbackRoute], "rejected\ninvalid_url"),
+            ("empty-dest", ["req-7", "scene-1", validURL, "  ", "false", callbackRoute], "rejected\ninvalid_callback_destination"),
+            ("http-dest", ["req-8", "scene-1", validURL, "http://cb.example.com/done", "false", callbackRoute], "rejected\ninvalid_callback_destination"),
+            ("query-dest", ["req-9", "scene-1", validURL, "https://cb.example.com/done?token=\(secret)", "false", callbackRoute], "rejected\ninvalid_callback_destination"),
+            ("bare-https-dest", ["req-10", "scene-1", validURL, "https", "false", callbackRoute], "rejected\ninvalid_callback_destination"),
+            ("unsupported-custom-scheme", ["req-11", "scene-1", validURL, "faber-auth", "false", callbackRoute], "rejected\nunsupported"),
+            ("unsupported-custom-url", ["req-12", "scene-1", validURL, "faber-auth://callback", "true", callbackRoute], "rejected\nunsupported"),
+            ("unsupported-https-dest", ["req-13", "scene-1", validURL, "https://cb.example.com/done", "false", callbackRoute], "rejected\nunsupported"),
+        ]
+
+        record("apple:ios/web_auth :: matrix-validation-and-unsupported") {
+            let counter = CallbackCounter()
+            for entry in startCases {
+                FaberSermo.reset()
+                faberInstallRoutes()
+                installFaberHost(context.host)
+                FaberSermo.registerRoute(callbackRoute) { _ in
+                    counter.increment()
+                    return nil
+                }
+                let genVal = probe_web_auth_start(
+                    id: entry.args[0],
+                    scene_id: entry.args[1],
+                    url: entry.args[2],
+                    callback_destination: entry.args[3],
+                    prefers_ephemeral: entry.args[4] == "true",
+                    callback_route: entry.args[5]
+                )
+                try expectEqual(genVal, entry.expected)
+                try expect(!genVal.contains(secret), "\(entry.label): secret leaked in wire value")
+                guard let parsed = FaberAppleWebAuthResult.parse(genVal) else {
+                    throw ProbeError(message: "\(entry.label): failed to parse generated result \(String(reflecting: genVal))")
+                }
+                try expectEqual(parsed.wireValue, entry.expected)
+
+                guard let answerVal = try FaberSermo.answer(
+                    "@faberlang/apple-host-probe:web_auth_start",
+                    opener: entry.args
+                ) as? String else {
+                    throw ProbeError(message: "\(entry.label): answer route did not return String")
+                }
+                try expectEqual(answerVal, entry.expected)
+
+                FaberSermo.reset()
+                context.host.install()
+                FaberSermo.registerRoute(callbackRoute) { _ in
+                    counter.increment()
+                    return nil
+                }
+                for route in ["apple:ios/web_auth/start", "@faberlang/apple:ios/web_auth/start"] {
+                    let dynVal = try FaberSermo.open(route, opener: entry.args).readText()
+                    try expectEqual(dynVal, entry.expected)
+                    try expect(!dynVal.contains(secret), "\(entry.label): secret leaked via \(route)")
+                }
+            }
+
+            // Invalid ephemeral flag via dynamic dispatch (wrapper converts bool to "true"/"false").
+            FaberSermo.reset()
+            context.host.install()
+            let badEphemeralArgs = ["req-eph", "scene-1", validURL, "faber-auth", "maybe", callbackRoute]
+            for route in ["apple:ios/web_auth/start", "@faberlang/apple:ios/web_auth/start"] {
+                let dynVal = try FaberSermo.open(route, opener: badEphemeralArgs).readText()
+                try expectEqual(dynVal, "rejected\ninvalid_ephemeral_flag")
+            }
+
+            // Cancel validation and unsupported path on macOS.
+            FaberSermo.reset()
+            faberInstallRoutes()
+            installFaberHost(context.host)
+            try expectEqual(probe_web_auth_cancel(id: "   "), "invalid_id")
+            try expectEqual(probe_web_auth_cancel(id: "req-1"), "unsupported")
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:ios/web_auth/cancel", "@faberlang/apple:ios/web_auth/cancel"] {
+                try expectEqual(try FaberSermo.open(route, opener: "  ").readText(), "invalid_id")
+                try expectEqual(try FaberSermo.open(route, opener: "req-1").readText(), "unsupported")
+            }
+
+            try expect(counter.count == 0, "rejected web_auth calls must never invoke callbackRoute (got \(counter.count))")
+        }
+
+        record("apple:ios/web_auth :: matrix-malformed-input") {
+            let validArgs = ["req-1", "scene-1", validURL, "faber-auth", "false", callbackRoute]
+            for badArgs in [Array(validArgs.prefix(5)), validArgs + ["extra"]] {
+                FaberSermo.reset()
+                installFaberHost(context.host)
+                try expectFault(kind: "invalid_argument") {
+                    _ = try FaberSermo.open("@faberlang/apple:ios/web_auth/start", opener: badArgs).readText()
+                }
+                FaberSermo.reset()
+                context.host.install()
+                for route in ["apple:ios/web_auth/start", "@faberlang/apple:ios/web_auth/start"] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(route, opener: badArgs).readText()
+                    }
+                }
+            }
+
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:ios/web_auth/start", "@faberlang/apple:ios/web_auth/start", "apple:ios/web_auth/cancel", "@faberlang/apple:ios/web_auth/cancel"] {
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(route, opener: 42).readText()
                 }
             }
         }

@@ -23,6 +23,9 @@ answer 'apple:net/unsubscribe' (string name) external → bool
 answer 'apple:net/current' () external → string
 answer 'apple:ios/biometrics/availability' () external → string
 
+answer 'apple:ios/web_auth/start' (list<string> args) external → string
+answer 'apple:ios/web_auth/cancel' (string id) external → string
+
 @ public
 fn read_text(string path) → string {
     return call 'apple:fs/read_text' (path) ⊥ ""
@@ -117,4 +120,29 @@ fn net_current() → string {
 @ public
 fn ios_biometrics_availability() → string {
     return call 'apple:ios/biometrics/availability' ⊥ «{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}»
+}
+
+@ public
+fn web_auth_start(
+    string id,
+    string scene_id,
+    string url,
+    string callback_destination,
+    bool prefers_ephemeral,
+    string callback_route
+) → string {
+    let string ephemeral ← when prefers_ephemeral then "true" else "false"
+    return call 'apple:ios/web_auth/start' ([
+        id,
+        scene_id,
+        url,
+        callback_destination,
+        ephemeral,
+        callback_route
+    ]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn web_auth_cancel(string id) → string {
+    return call 'apple:ios/web_auth/cancel' (id) ⊥ "host_unavailable"
 }

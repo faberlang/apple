@@ -26,7 +26,8 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:ios/share`: iOS-only `UIActivityViewController` share sheet for text and `http`/`https` URLs, anchored strictly to the originating scene (with valid iPad popover anchor) and returning correlated completion events via `FaberAppleEvents`
   - `apple:ios/haptics/*`: iOS-only UIKit feedback generators (`selection`, `impact`, `notification`) invoked on `@MainActor`, returning explicit acceptance vs invalid/unsupported results without implying perceptible hardware vibration
   - `apple:ios/biometrics/*`: iOS-only biometric capability query backed by `LocalAuthentication` (`availability`), without prompting or granting access
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `net.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`, `ios_biometrics.fab`) under route namespace `@faberlang/apple`.
+  - `apple:ios/web_auth/*`: iOS-only cancellable `ASWebAuthenticationSession` adapter anchored to the requesting scene with strict callback destination validation, distinct completion/cancellation/unavailable/error events via `FaberAppleEvents`, and sanitized diagnostics (`start`, `cancel`)
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `net.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`, `ios_biometrics.fab`, `web_auth.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 - **`Tests/HostProbeFixture/`**: Reusable Swift 6 CLI probe exercising freshly emitted `FaberHost` bindings and dynamic `FaberAppleHost.dispatch` routing against the real `FaberRuntime` and `FaberApple` products.
 
@@ -423,6 +424,38 @@ Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 
   - **Swift helpers:** `FaberAppleBiometricsAvailability.parse(_:)` rejects malformed JSON, contradictory `available`/`status` combinations, `available == true` with `biometry_type == "none"`, and any payload with `authenticated == true`. `FaberAppleHost(biometricsContextFactory:)` accepts an injectable `FaberAppleBiometricsContext` factory (reusable for prompt evaluation and deterministic unit tests).
 - **Fresh-context evaluation (enrollment changes):** Every query allocates a fresh `LAContext` from `contextFactory` with no capability caching, so device or Simulator enrollment changes (for example Simulator **Features → Face ID → Enrolled**, since `xcrun simctl` has no enrollment toggle command) are reflected on the next call.
 - **Platform guards:** `LocalAuthentication` is imported only inside `#if os(iOS)`, and `UIKit` is not imported. Non-iOS platforms return status `"unsupported"` cleanly without touching iOS frameworks.
+
+## iOS Web Authentication (`apple:ios/web_auth/start`, `apple:ios/web_auth/cancel`)
+
+`apple:ios/web_auth/start` and `apple:ios/web_auth/cancel` (canonical `@faberlang/apple:ios/web_auth/*`, contract in `src/web_auth.fab`, helper `FaberAppleWebAuth`) adapt `ASWebAuthenticationSession` on iOS 18+ with strict scene-anchor ownership via `FaberApplePresentation`. Token exchange and credential storage remain the responsibility of the app.
+
+- **Availability:** Supported on **iOS 18+** (`AuthenticationServices` and `UIKit` remain behind `#if os(iOS)` guards). On **macOS**, tvOS, watchOS, and visionOS, inputs are still validated and valid requests synchronously return `"rejected\nunsupported"` (for `start`) or `"unsupported"` (for `cancel`) with no callback dispatched.
+- **Start arguments (`list<string>` of length 6):** `[id, scene_id, url, callback_destination, prefers_ephemeral, callback_route]`
+  - `id`: non-empty (trimmed) request identifier correlated to the terminal callback and explicit cancellation. Duplicate active IDs are rejected with `duplicate_request` until the prior request reaches a terminal state.
+  - `scene_id`: non-empty (trimmed) identifier resolved through `FaberApplePresentation`. Never falls back to another connected window if missing, stale, inactive, backgrounded, hidden, busy, or disconnected.
+  - `url`: non-empty `https://` URL with a non-empty host. Non-HTTPS schemes and malformed URLs are rejected as `invalid_url` without echoing the URL.
+  - `callback_destination`: accepted return destination — either a bare custom scheme (e.g. `"myapp"`), a custom URL destination (e.g. `"myapp://oauth/callback"`), or an `https://` universal-link destination with host and path (e.g. `"https://auth.example.com/callback"`). Rejects `http://`, forbidden schemes (`file`, `javascript`, `data`, `about`, `blob`, `ws`, `wss`), bare `http`/`https`, credentials, query strings, fragments, whitespace, and control characters as `invalid_callback_destination`.
+  - `prefers_ephemeral`: `"true"`/`"1"`/`"yes"` or `"false"`/`"0"`/`"no"`/`""` (mapped to `prefersEphemeralWebBrowserSession`). Any other value returns `invalid_ephemeral_flag`.
+  - `callback_route`: non-empty (trimmed) Faber `answer` route invoked strictly once on `@MainActor` via `FaberAppleEvents.dispatch`.
+  - Wrong list length throws `FaberSermoFault(kind: "invalid_argument")`; non-list openers throw `FaberSermoFault(kind: "wrong_type")`.
+- **Start synchronous return (`FaberAppleWebAuthResult`):**
+  - `"accepted"`: Session started and retained alongside its weak-window `ASWebAuthenticationPresentationContextProviding` adapter until completion, cancellation, disconnect, or `cancelAll()`. Exactly **one** terminal event is delivered to `callback_route` on `@MainActor`.
+  - `"rejected\n<reason>"`: Request rejected synchronously with **no** callback dispatched and no session/window retained:
+    - Input validation: `invalid_id`, `invalid_scene_id`, `invalid_callback_route`, `invalid_url`, `invalid_callback_destination`, `invalid_ephemeral_flag`
+    - Platform / host: `unsupported` (non-iOS), `host_unavailable` (`src/web_auth.fab` fallback when no host is installed)
+    - Scene / session state: `duplicate_request`, `start_refused`, `missing_anchor`, `stale_anchor`, `scene_disconnected`, `scene_mismatch`, `scene_inactive`, `scene_in_background`, `window_hidden`, `missing_presenter`, `presenter_detached`, `busy_existing_presentation`, `busy_transition_in_progress`
+- **Cancel route (`apple:ios/web_auth/cancel`):** Accepts `id` (`string`, throwing `wrong_type` for non-strings) and returns `"cancelled"` (cancelling the active session, releasing ownership, and dispatching a single terminal `"cancelled"` event with `reason: "app_cancelled"`), `"not_found"`, `"invalid_id"`, `"unsupported"` (non-iOS), or `"host_unavailable"` (no-host fallback in `src/web_auth.fab`).
+- **Terminal callback JSON payload (`FaberAppleWebAuthEvent`):**
+  ```json
+  {"callback_url":"faber-auth://callback?code=abc&state=xyz","error":"","id":"auth-1","outcome":"completed","reason":"","scene_id":"scene-main"}
+  ```
+  - `outcome`: one of four distinct terminal values:
+    - `"completed"`: `callback_url` matched `callback_destination` (scheme, and host/path when specified); `reason` and `error` are `""`.
+    - `"cancelled"`: `callback_url` is `""`; `reason` is `"user_cancelled"` or `"app_cancelled"`.
+    - `"unavailable"`: `callback_url` is `""`; `reason` is `"scene_disconnected"`, `"presentation_context_not_provided"`, or `"presentation_context_invalid"`.
+    - `"error"`: `callback_url` is `""`; `reason` is `"unexpected_callback_url"`, `"missing_callback_url"`, or `"session_error"`. `error` contains only sanitized codes (`session_error:<domain>:<code>`, never raw URLs, query parameters, fragments, or `localizedDescription`).
+  - Late completions after app cancel, duplicate completions, completions from a prior request after restarting with the same `id`, and events after `FaberAppleWebAuth.cancelAll()` are dropped so each accepted operation produces strictly one terminal reply.
+- **Focused device fixture & opt-in hardware testing:** See [Tests/WebAuthDeviceFixture/README.md](Tests/WebAuthDeviceFixture/README.md) for the standalone iOS 18 probe app, controlled-redirect test runbook, opt-in signed-device commands, and separate evidence template distinguishing fake/unit tests, Simulator verification, and signed physical hardware runs.
 
 ## Adding to Xcode or SwiftPM
 

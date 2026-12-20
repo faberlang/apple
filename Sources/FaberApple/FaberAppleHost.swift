@@ -835,6 +835,27 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleBiometrics.availabilityJSON(contextFactory: biometricsContextFactory)
     }
 
+    open func apple_ios_web_auth_start(_ args: [String]) throws -> String {
+        guard args.count == 6 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:ios/web_auth/start expects [id, sceneId, url, callbackDestination, prefersEphemeral, callbackRoute]"
+            )
+        }
+        return FaberAppleWebAuth.start(
+            id: args[0],
+            sceneID: args[1],
+            url: args[2],
+            callbackDestination: args[3],
+            prefersEphemeral: args[4],
+            callbackRoute: args[5]
+        )
+    }
+
+    open func apple_ios_web_auth_cancel(_ id: String) throws -> String {
+        FaberAppleWebAuth.cancel(id: id)
+    }
+
     // MARK: - Dynamic FaberSermo Dispatch
 
     /// Install this host directly onto `FaberSermo` for dynamic route dispatch.
@@ -1158,6 +1179,12 @@ open class FaberAppleHost: @unchecked Sendable {
                 route: route
             )
             return try apple_ios_biometrics_availability()
+        case "apple:ios/web_auth/start":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_ios_web_auth_start(args)
+        case "apple:ios/web_auth/cancel":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_ios_web_auth_cancel(id)
         default:
             throw FaberSermoFault(kind: "unavailable", message: "unsupported ad route: \(route)")
         }
