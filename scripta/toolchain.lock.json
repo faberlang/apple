@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "releaseRepo": "faberlang/releases",
+  "schema": {
+    "hir": 167
+  },
+  "targets": {
+    "aarch64-apple-darwin": {
+      "os": "Darwin",
+      "arch": "arm64",
+      "faber": {
+        "component": "faber",
+        "version": "1.40.0",
+        "tag": "faber-v1.40.0",
+        "commit": "4cb7eb6e9ba18b5f61805965a3b2050f90e0abc1",
+        "asset": "faber-v1.40.0-aarch64-apple-darwin.tar.gz",
+        "url": "https://github.com/faberlang/releases/releases/download/faber-v1.40.0/faber-v1.40.0-aarch64-apple-darwin.tar.gz",
+        "sha256": "ec1b746097d865c06c92c6544971a1cc47e2e8bccc8c31a123720df1396ae685",
+        "binary": "bin/faber",
+        "binarySha256": "dca84f59ce71112f9c260591ff1be42ec7a0b33170d1fef406fcc3eddd5ee5bf",
+        "identityAsset": "faber-v1.40.0-aarch64-apple-darwin.identity.json",
+        "identitySha256": "b10c30ce25b286ee72e203418caf30580a15b20b3d881d954ed41a397eb331a4"
+      },
+      "swiftEmitter": {
+        "component": "faber-emit-swift",
+        "package": "@faberlang/faber-emit-swift",
+        "version": "1.38.1",
+        "tag": "faber-emit-swift-v1.38.1",
+        "commit": "7ccdfe1aa91897803ca3f140f23545dfe94cefb5",
+        "asset": "faber-emit-swift-v1.38.1-aarch64-apple-darwin.tar.gz",
+        "url": "https://github.com/faberlang/releases/releases/download/faber-emit-swift-v1.38.1/faber-emit-swift-v1.38.1-aarch64-apple-darwin.tar.gz",
+        "sha256": "85aed894ffd382523fca6a2f682f74abf35c56201484cc612f910f25210961cc",
+        "binary": "bin/faber-emit-swift",
+        "binarySha256": "86437d9d1f1c26dae8cb8149f7a743407265bcb1bd63d4b582436504eabf70c3",
+        "protocolVersion": 1,
+        "hirSchema": 167,
+        "faberRange": ">=1.38.0, <2.0.0",
+        "identityAsset": "faber-emit-swift-v1.38.1-aarch64-apple-darwin.identity.json",
+        "identitySha256": "072aacdf2fd01c2bf8cfe8167a1f835cb7b070fb54910c0771c8b6799980915d"
+      }
+    }
+  }
+}

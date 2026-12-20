@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Bootstrap and verify a pinned Faber + Swift emitter toolchain pair."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, List, Optional, Tuple
+
+
+class BootstrapError(RuntimeError):
+    """Expected bootstrap or verification failure."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def detect_host_target() -> str:
+    system = platform.system()
+    machine = platform.machine().lower()
+    mapping = {
+        ("Darwin", "arm64"): "aarch64-apple-darwin",
+        ("Darwin", "aarch64"): "aarch64-apple-darwin",
+        ("Darwin", "x86_64"): "x86_64-apple-darwin",
+        ("Linux", "x86_64"): "x86_64-unknown-linux-gnu",
+        ("Linux", "aarch64"): "aarch64-unknown-linux-gnu",
+        ("Linux", "arm64"): "aarch64-unknown-linux-gnu",
+        ("Windows", "amd64"): "x86_64-pc-windows-msvc",
+        ("Windows", "x86_64"): "x86_64-pc-windows-msvc",
+    }
+    return mapping.get((system, machine), f"{machine}-{system.lower()}")
+
+
+def require_str(obj: Dict[str, Any], key: str, context: str) -> str:
+    value = obj.get(key)
+    if not isinstance(value, str) or not value:
+        raise BootstrapError(f"lockfile {context}: missing or invalid string field '{key}'")
+    return value
+
+
+def require_int(obj: Dict[str, Any], key: str, context: str) -> int:
+    value = obj.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BootstrapError(f"lockfile {context}: missing or invalid integer field '{key}'")
+    return value
+
+
+def require_sha256(obj: Dict[str, Any], key: str, context: str) -> str:
+    value = require_str(obj, key, context).lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise BootstrapError(f"lockfile {context}: field '{key}' is not a valid SHA-256 hex digest")
+    return value
+
+
+def load_lock(lock_path: Path) -> Tuple[Dict[str, Any], str, int]:
+    if not lock_path.is_file():
+        raise BootstrapError(f"lockfile not found: {lock_path}")
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise BootstrapError(f"failed to parse lockfile {lock_path}: {exc}") from exc
+    if not isinstance(lock, dict):
+        raise BootstrapError(f"lockfile must be a JSON object: {lock_path}")
+    if lock.get("schemaVersion") != 1:
+        raise BootstrapError(
+            f"unsupported lockfile schemaVersion: {lock.get('schemaVersion')!r} (expected 1)"
+        )
+    release_repo = require_str(lock, "releaseRepo", "root")
+    schema = lock.get("schema")
+    if not isinstance(schema, dict):
+        raise BootstrapError("lockfile root: missing or invalid object field 'schema'")
+    hir_schema = require_int(schema, "hir", "schema")
+    if not isinstance(lock.get("targets"), dict) or not lock["targets"]:
+        raise BootstrapError("lockfile root: missing or empty 'targets' object")
+    return lock, release_repo, hir_schema
+
+
+def validate_tool_spec(
+    spec: Dict[str, Any],
+    name: str,
+    release_repo: str,
+    expected_target: str,
+) -> None:
+    context = f"targets.{expected_target}.{name}"
+    require_str(spec, "component", context)
+    require_str(spec, "version", context)
+    require_str(spec, "tag", context)
+    require_str(spec, "asset", context)
+    url = require_str(spec, "url", context)
+    expected_prefix = f"https://github.com/{release_repo}/releases/download/"
+    if not url.startswith(expected_prefix):
+        raise BootstrapError(
+            f"lockfile {context}: url must start with {expected_prefix!r}, got {url!r}"
+        )
+    require_sha256(spec, "sha256", context)
+    binary = require_str(spec, "binary", context)
+    rel = PurePosixPath(binary)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise BootstrapError(f"lockfile {context}: unsafe binary path {binary!r}")
+    require_sha256(spec, "binarySha256", context)
+    if name == "swiftEmitter":
+        require_int(spec, "protocolVersion", context)
+        require_int(spec, "hirSchema", context)
+
+
+def verify_sha256(path: Path, expected: str, label: str) -> str:
+    actual = sha256_file(path)
+    if actual != expected:
+        raise BootstrapError(
+            f"SHA-256 mismatch for {label} ({path}): expected {expected}, got {actual}"
+        )
+    return actual
+
+
+def safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
+    with tarfile.open(archive_path, "r:gz") as tf:
+        members = tf.getmembers()
+        if not members:
+            raise BootstrapError(f"archive is empty: {archive_path}")
+        for member in members:
+            raw_name = member.name
+            if raw_name in ("", "."):
+                continue
+            member_path = PurePosixPath(raw_name)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise BootstrapError(
+                    f"unsafe path in archive {archive_path}: {raw_name!r}"
+                )
+            if not (member.isfile() or member.isdir()):
+                raise BootstrapError(
+                    f"unsupported archive entry type in {archive_path}: {raw_name!r}"
+                )
+            target = (dest_dir / Path(*member_path.parts)).resolve()
+            root = dest_dir.resolve()
+            if target != root and root not in target.parents:
+                raise BootstrapError(
+                    f"archive entry escapes destination in {archive_path}: {raw_name!r}"
+                )
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    raise BootstrapError(
+                        f"failed to read archive entry in {archive_path}: {raw_name!r}"
+                    )
+                with src, target.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                mode = stat.S_IMODE(member.mode) & 0o777
+                if mode:
+                    os.chmod(target, mode)
+
+
+def ensure_tool(
+    spec: Dict[str, Any],
+    tools_dir: Path,
+    target_triple: str,
+    archive_dir: Optional[Path],
+    offline: bool,
+) -> Dict[str, Any]:
+    component = spec["component"]
+    version = spec["version"]
+    asset = spec["asset"]
+    url = spec["url"]
+    expected_archive_sha = spec["sha256"].lower()
+    expected_binary_sha = spec["binarySha256"].lower()
+    rel_binary = Path(*PurePosixPath(spec["binary"]).parts)
+
+    install_parent = tools_dir / "install" / target_triple
+    install_dir = install_parent / f"{component}-{version}-{expected_archive_sha[:12]}"
+    binary_path = install_dir / rel_binary
+    archive_cache_dir = tools_dir / "downloads" / target_triple
+    cached_archive = archive_cache_dir / asset
+
+    if binary_path.is_file():
+        verify_sha256(binary_path, expected_binary_sha, f"cached {component} binary")
+        ensure_executable(binary_path)
+        return {
+            "component": component,
+            "version": version,
+            "commit": spec.get("commit"),
+            "tag": spec["tag"],
+            "asset": asset,
+            "archiveSha256": expected_archive_sha,
+            "binarySha256": expected_binary_sha,
+            "installDir": str(install_dir),
+            "binaryPath": str(binary_path),
+            "cache": "warm",
+        }
+
+    # Resolve archive source and strictly verify its SHA-256 before extraction.
+    archive_to_extract: Optional[Path] = None
+    archive_source = "download"
+    if archive_dir is not None:
+        candidate = archive_dir / asset
+        if candidate.is_file():
+            verify_sha256(candidate, expected_archive_sha, f"archive {asset}")
+            archive_to_extract = candidate
+            archive_source = "archive-dir"
+
+    if archive_to_extract is None and cached_archive.is_file():
+        try:
+            verify_sha256(cached_archive, expected_archive_sha, f"cached archive {asset}")
+            archive_to_extract = cached_archive
+            archive_source = "download-cache"
+        except BootstrapError:
+            cached_archive.unlink(missing_ok=True)
+            raise
+
+    if archive_to_extract is None:
+        if offline:
+            raise BootstrapError(
+                f"missing cached {component} ({version}) and archive {asset} in --offline mode"
+            )
+        archive_cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, part_name = tempfile.mkstemp(
+            prefix=f".{asset}.", suffix=".part", dir=str(archive_cache_dir)
+        )
+        os.close(fd)
+        part_path = Path(part_name)
+        try:
+            cmd = ["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "-o", str(part_path), url]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                stderr = proc.stderr.strip() or f"curl exited with status {proc.returncode}"
+                raise BootstrapError(f"failed to download {url}: {stderr}")
+            if part_path.stat().st_size == 0:
+                raise BootstrapError(f"downloaded empty archive from {url}")
+            verify_sha256(part_path, expected_archive_sha, f"downloaded archive {asset}")
+            part_path.replace(cached_archive)
+        finally:
+            part_path.unlink(missing_ok=True)
+        archive_to_extract = cached_archive
+
+    install_parent.mkdir(parents=True, exist_ok=True)
+    tmp_extract = Path(tempfile.mkdtemp(prefix=f".tmp-{component}-", dir=str(install_parent)))
+    try:
+        safe_extract_tar_gz(archive_to_extract, tmp_extract)
+        extracted_binary = tmp_extract / rel_binary
+        if not extracted_binary.is_file():
+            raise BootstrapError(
+                f"expected binary {rel_binary} not found inside archive {asset}"
+            )
+        verify_sha256(extracted_binary, expected_binary_sha, f"extracted {component} binary")
+        ensure_executable(extracted_binary)
+        if install_dir.exists():
+            shutil.rmtree(install_dir, ignore_errors=True)
+        tmp_extract.replace(install_dir)
+    finally:
+        if tmp_extract.exists():
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+
+    return {
+        "component": component,
+        "version": version,
+        "commit": spec.get("commit"),
+        "tag": spec["tag"],
+        "asset": asset,
+        "archiveSha256": expected_archive_sha,
+        "binarySha256": expected_binary_sha,
+        "archiveSource": archive_source,
+        "installDir": str(install_dir),
+        "binaryPath": str(binary_path),
+        "cache": "cold",
+    }
+
+
+def ensure_executable(path: Path) -> None:
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if (mode & 0o111) != 0o111:
+        os.chmod(path, mode | 0o755)
+
+
+def prepare_isolated_env(
+    tools_dir: Path,
+    target_triple: str,
+    faber_bin: Path,
+    emitter_bin: Path,
+    extra_path: Optional[str] = None,
+) -> Tuple[Dict[str, str], Path, Path]:
+    iso_home = tools_dir / "home"
+    iso_cache = iso_home / ".cache"
+    iso_bin = tools_dir / "bin" / target_triple
+    iso_home.mkdir(parents=True, exist_ok=True)
+    iso_cache.mkdir(parents=True, exist_ok=True)
+    if iso_bin.exists():
+        shutil.rmtree(iso_bin, ignore_errors=True)
+    iso_bin.mkdir(parents=True, exist_ok=True)
+
+    for link_name, target in (("faber", faber_bin), ("faber-emit-swift", emitter_bin)):
+        link_path = iso_bin / link_name
+        link_path.unlink(missing_ok=True)
+        link_path.symlink_to(target.resolve())
+
+    path_parts = [str(iso_bin)]
+    if extra_path:
+        path_parts.append(extra_path)
+    else:
+        path_parts.extend(["/usr/bin", "/bin"])
+
+    env: Dict[str, str] = {
+        "HOME": str(iso_home),
+        "XDG_CACHE_HOME": str(iso_cache),
+        "XDG_CONFIG_HOME": str(iso_home / ".config"),
+        "XDG_DATA_HOME": str(iso_home / ".local" / "share"),
+        "PATH": ":".join(path_parts),
+        "FABER": str(iso_bin / "faber"),
+        "FABER_EMIT_SWIFT": str(iso_bin / "faber-emit-swift"),
+        "FABER_TOOLS_HOME": str(tools_dir),
+    }
+    for passthrough in ("TMPDIR", "LANG", "LC_ALL", "TERM", "DEVELOPER_DIR"):
+        if passthrough in os.environ:
+            env[passthrough] = os.environ[passthrough]
+    return env, iso_home, iso_bin
+
+
+def verify_toolchain_pair(
+    env: Dict[str, str],
+    faber_spec: Dict[str, Any],
+    emitter_spec: Dict[str, Any],
+    expected_hir_schema: int,
+    pinned_emitter_bin: Path,
+) -> Dict[str, Any]:
+    faber_exe = env["FABER"]
+    emitter_exe = env["FABER_EMIT_SWIFT"]
+
+    # 1. Verify faber version.
+    ver_proc = subprocess.run([faber_exe, "--version"], env=env, capture_output=True, text=True)
+    if ver_proc.returncode != 0:
+        raise BootstrapError(
+            f"faber --version failed ({ver_proc.returncode}): {ver_proc.stderr.strip()}"
+        )
+    reported_faber_ver = ver_proc.stdout.strip()
+    expected_faber_ver = f"faber {faber_spec['version']}"
+    if reported_faber_ver != expected_faber_ver:
+        raise BootstrapError(
+            f"faber version mismatch: expected {expected_faber_ver!r}, got {reported_faber_ver!r}"
+        )
+
+    # 2. Verify Swift emitter capabilities and schema match the lockfile.
+    cap_proc = subprocess.run([emitter_exe, "capabilities"], env=env, capture_output=True, text=True)
+    if cap_proc.returncode != 0:
+        raise BootstrapError(
+            f"faber-emit-swift capabilities failed ({cap_proc.returncode}): "
+            f"{cap_proc.stderr.strip() or cap_proc.stdout.strip()}"
+        )
+    try:
+        caps = json.loads(cap_proc.stdout)
+    except Exception as exc:
+        raise BootstrapError(f"failed to parse faber-emit-swift capabilities JSON: {exc}") from exc
+
+    if caps.get("target") != "swift":
+        raise BootstrapError(f"emitter target mismatch: expected 'swift', got {caps.get('target')!r}")
+    if caps.get("protocol_version") != emitter_spec["protocolVersion"]:
+        raise BootstrapError(
+            f"emitter protocol_version mismatch: expected {emitter_spec['protocolVersion']}, "
+            f"got {caps.get('protocol_version')!r}"
+        )
+    if not caps.get("supports_package"):
+        raise BootstrapError("emitter does not declare supports_package=true")
+    if not caps.get("supports_emit_library"):
+        raise BootstrapError("emitter does not declare supports_emit_library=true")
+    schema_versions = caps.get("schema_versions")
+    if not isinstance(schema_versions, dict) or not isinstance(schema_versions.get("hir"), int):
+        raise BootstrapError(
+            f"emitter capabilities missing integer schema_versions.hir: {schema_versions!r}"
+        )
+    plugin_hir = schema_versions["hir"]
+    if plugin_hir != emitter_spec["hirSchema"] or plugin_hir != expected_hir_schema:
+        raise BootstrapError(
+            f"emitter HIR schema mismatch: lock expects {expected_hir_schema} "
+            f"(emitter pin {emitter_spec['hirSchema']}), plugin reports {plugin_hir}"
+        )
+
+    # 3. Verify faber discovers strictly our pinned plugin binary and accepts it.
+    tgt_proc = subprocess.run([faber_exe, "targets"], env=env, capture_output=True, text=True)
+    if tgt_proc.returncode != 0:
+        raise BootstrapError(
+            f"faber targets failed ({tgt_proc.returncode}): {tgt_proc.stderr.strip()}"
+        )
+    swift_line = None
+    for line in tgt_proc.stdout.splitlines():
+        if line.startswith("swift "):
+            swift_line = line
+            break
+    if swift_line is None:
+        raise BootstrapError(
+            "isolated discovery failed: `faber targets` did not list target 'swift'"
+        )
+    avail_match = re.search(r"\bavailable=(\S+)", swift_line)
+    if not avail_match or avail_match.group(1) != "yes":
+        raise BootstrapError(f"Swift emitter plugin rejected by faber: {swift_line}")
+    plugin_match = re.search(r"\bplugin=(.+)$", swift_line)
+    if not plugin_match:
+        raise BootstrapError(f"failed to parse resolved plugin path from: {swift_line}")
+    resolved_plugin = plugin_match.group(1).strip()
+    if os.path.realpath(resolved_plugin) != os.path.realpath(str(pinned_emitter_bin)):
+        raise BootstrapError(
+            f"plugin discovery was not isolated: expected {pinned_emitter_bin.resolve()}, "
+            f"faber resolved {os.path.realpath(resolved_plugin)}"
+        )
+
+    return {
+        "faberVersionOutput": reported_faber_ver,
+        "protocolVersion": caps["protocol_version"],
+        "hirSchema": plugin_hir,
+        "inputTiers": caps.get("input_tiers", []),
+        "supportsPackage": bool(caps.get("supports_package")),
+        "supportsEmitLibrary": bool(caps.get("supports_emit_library")),
+        "resolvedPlugin": resolved_plugin,
+    }
+
+
+def verify_example_package(
+    env: Dict[str, str],
+    repo_root: Path,
+    emit_out: Optional[Path],
+) -> Dict[str, Any]:
+    faber_exe = env["FABER"]
+    example_dir = repo_root / "examples" / "hello-apple"
+    if not (example_dir / "faber.toml").is_file():
+        raise BootstrapError(f"example package not found: {example_dir}")
+
+    # 1. Package check.
+    check_proc = subprocess.run(
+        [faber_exe, "check", "--package", str(example_dir)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if check_proc.returncode != 0:
+        raise BootstrapError(
+            f"faber check --package failed ({check_proc.returncode}): "
+            f"{check_proc.stderr.strip() or check_proc.stdout.strip()}"
+        )
+
+    # 2. Fresh Swift library emission.
+    temp_dir_to_clean: Optional[Path] = None
+    if emit_out is None:
+        temp_dir_to_clean = Path(tempfile.mkdtemp(prefix="faber-hello-apple-"))
+        out_path = temp_dir_to_clean / "Generated.swift"
+    else:
+        out_path = emit_out.resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.unlink(missing_ok=True)
+
+    try:
+        emit_proc = subprocess.run(
+            [
+                faber_exe,
+                "emit",
+                "--package",
+                "-t",
+                "swift",
+                "--library",
+                str(example_dir),
+                "-o",
+                str(out_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if emit_proc.returncode != 0:
+            raise BootstrapError(
+                f"faber emit failed ({emit_proc.returncode}): "
+                f"{emit_proc.stderr.strip() or emit_proc.stdout.strip()}"
+            )
+        if not out_path.is_file():
+            raise BootstrapError(f"expected emitted Swift library was not created: {out_path}")
+
+        content = out_path.read_text(encoding="utf-8")
+        if not content.strip():
+            raise BootstrapError(f"emitted Swift library is empty: {out_path}")
+
+        required_markers = [
+            "import FaberRuntime",
+            "public protocol FaberHost",
+            "public func faberInstallRoutes()",
+            "public func installFaberHost(_ host: any FaberHost)",
+            "public func greeting_summary(",
+            "public func record_tap(",
+        ]
+        missing = [marker for marker in required_markers if marker not in content]
+        if missing:
+            raise BootstrapError(
+                f"emitted Swift library missing expected declarations: {', '.join(missing)}"
+            )
+        if re.search(r"(?m)^\s*@main\b", content) or re.search(
+            r"(?m)^\s*(?:public\s+)?func\s+main\s*\(", content
+        ):
+            raise BootstrapError(
+                "emitted Swift library unexpectedly contains an executable entry point"
+            )
+
+        return {
+            "example": str(example_dir),
+            "checkOutput": (check_proc.stdout.strip() or check_proc.stderr.strip()),
+            "outputPath": str(out_path),
+            "bytes": out_path.stat().st_size,
+            "sha256": sha256_file(out_path),
+            "keptOutput": emit_out is not None,
+        }
+    finally:
+        if temp_dir_to_clean is not None:
+            shutil.rmtree(temp_dir_to_clean, ignore_errors=True)
+
+
+def print_text_report(report: Dict[str, Any]) -> None:
+    print(f"target: {report['target']} ({report['os']} {report['arch']})")
+    print(f"schema: hir={report['schema']['hir']} protocol={report['schema']['protocolVersion']}")
+    print(f"tools_dir: {report['toolsDir']}")
+    print(f"isolated_home: {report['isolatedHome']}")
+    print(f"isolated_bin: {report['isolatedBin']}")
+    faber = report["faber"]
+    emitter = report["swiftEmitter"]
+    print(
+        f"faber: {faber['version']} ({faber['cache']}) "
+        f"bin={faber['binaryPath']} sha256={faber['binarySha256'][:12]}"
+    )
+    print(
+        f"swift_emitter: {emitter['version']} ({emitter['cache']}) "
+        f"bin={emitter['binaryPath']} sha256={emitter['binarySha256'][:12]}"
+    )
+    print(f"resolved_plugin: {report['discovery']['resolvedPlugin']}")
+    if "exampleVerification" in report:
+        ex = report["exampleVerification"]
+        print(
+            f"example_verified: {ex['example']} -> {ex['outputPath']} "
+            f"({ex['bytes']} bytes, sha256={ex['sha256'][:12]}, kept={ex['keptOutput']})"
+        )
+
+
+def parse_args(argv: List[str]) -> Tuple[argparse.Namespace, List[str]]:
+    if "--" in argv:
+        split_at = argv.index("--")
+        own_argv = argv[:split_at]
+        exec_argv = argv[split_at + 1 :]
+    else:
+        own_argv = argv
+        exec_argv = []
+
+    repo_root = Path(__file__).resolve().parent.parent
+    default_tools = os.environ.get("FABER_TOOLS_DIR") or str(repo_root / ".faber-tools")
+
+    parser = argparse.ArgumentParser(
+        description="Bootstrap and verify a pinned Faber and Swift emitter toolchain pair."
+    )
+    parser.add_argument(
+        "--lock",
+        default=str(repo_root / "scripta" / "toolchain.lock.json"),
+        help="Path to toolchain lock JSON (default: scripta/toolchain.lock.json).",
+    )
+    parser.add_argument(
+        "--tools-dir",
+        default=default_tools,
+        help="Directory for cached downloads, extracted tools, and isolated HOME.",
+    )
+    parser.add_argument(
+        "--target",
+        default=None,
+        help="Override detected host target triple (e.g. aarch64-apple-darwin).",
+    )
+    parser.add_argument(
+        "--archive-dir",
+        default=None,
+        help="Optional local directory containing pre-downloaded release tarballs.",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Fail instead of downloading if tools/archives are not already cached.",
+    )
+    parser.add_argument(
+        "--verify-example",
+        action="store_true",
+        help="Check examples/hello-apple and emit a fresh Swift library to verify the pair.",
+    )
+    parser.add_argument(
+        "--emit-out",
+        default=None,
+        help="Output path for --verify-example (default: temporary file removed after checks).",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Report format (default: text).",
+    )
+    parser.add_argument(
+        "--exec",
+        dest="do_exec",
+        action="store_true",
+        help="Execute the command after '--' inside the isolated toolchain environment.",
+    )
+
+    args = parser.parse_args(own_argv)
+    if args.do_exec and not exec_argv:
+        parser.error("--exec requires a command after '--'")
+    if not args.do_exec and exec_argv:
+        parser.error("unexpected arguments after '--'; pass --exec to run a command")
+    if args.emit_out and not args.verify_example:
+        parser.error("--emit-out requires --verify-example")
+    return args, exec_argv
+
+
+def main(argv: List[str]) -> int:
+    try:
+        args, exec_argv = parse_args(argv)
+        repo_root = Path(__file__).resolve().parent.parent
+        lock_path = Path(args.lock).resolve()
+        tools_dir = Path(args.tools_dir).resolve()
+        archive_dir = Path(args.archive_dir).resolve() if args.archive_dir else None
+        emit_out = Path(args.emit_out) if args.emit_out else None
+
+        lock, release_repo, hir_schema = load_lock(lock_path)
+        host_target = args.target or detect_host_target()
+        targets = lock["targets"]
+        if host_target not in targets:
+            supported = ", ".join(sorted(targets.keys()))
+            raise BootstrapError(
+                f"unsupported host target '{host_target}' "
+                f"(detected os={platform.system()} arch={platform.machine()}); "
+                f"pinned targets in {lock_path}: {supported}"
+            )
+
+        target_spec = targets[host_target]
+        if not isinstance(target_spec, dict):
+            raise BootstrapError(f"invalid target entry for '{host_target}'")
+        faber_spec = target_spec.get("faber")
+        emitter_spec = target_spec.get("swiftEmitter")
+        if not isinstance(faber_spec, dict) or not isinstance(emitter_spec, dict):
+            raise BootstrapError(
+                f"lockfile targets.{host_target} must define 'faber' and 'swiftEmitter'"
+            )
+        validate_tool_spec(faber_spec, "faber", release_repo, host_target)
+        validate_tool_spec(emitter_spec, "swiftEmitter", release_repo, host_target)
+
+        faber_info = ensure_tool(faber_spec, tools_dir, host_target, archive_dir, args.offline)
+        emitter_info = ensure_tool(emitter_spec, tools_dir, host_target, archive_dir, args.offline)
+
+        iso_env, iso_home, iso_bin = prepare_isolated_env(
+            tools_dir=tools_dir,
+            target_triple=host_target,
+            faber_bin=Path(faber_info["binaryPath"]),
+            emitter_bin=Path(emitter_info["binaryPath"]),
+        )
+        discovery = verify_toolchain_pair(
+            env=iso_env,
+            faber_spec=faber_spec,
+            emitter_spec=emitter_spec,
+            expected_hir_schema=hir_schema,
+            pinned_emitter_bin=Path(emitter_info["binaryPath"]),
+        )
+
+        report: Dict[str, Any] = {
+            "target": host_target,
+            "os": target_spec.get("os", platform.system()),
+            "arch": target_spec.get("arch", platform.machine()),
+            "releaseRepo": release_repo,
+            "toolsDir": str(tools_dir),
+            "isolatedHome": str(iso_home),
+            "isolatedBin": str(iso_bin),
+            "schema": {
+                "hir": discovery["hirSchema"],
+                "protocolVersion": discovery["protocolVersion"],
+            },
+            "faber": faber_info,
+            "swiftEmitter": emitter_info,
+            "discovery": discovery,
+        }
+
+        if args.verify_example:
+            report["exampleVerification"] = verify_example_package(iso_env, repo_root, emit_out)
+
+        if args.do_exec:
+            exec_env, _, _ = prepare_isolated_env(
+                tools_dir=tools_dir,
+                target_triple=host_target,
+                faber_bin=Path(faber_info["binaryPath"]),
+                emitter_bin=Path(emitter_info["binaryPath"]),
+                extra_path=os.environ.get("PATH"),
+            )
+            proc = subprocess.run(exec_argv, env=exec_env)
+            return proc.returncode
+
+        if args.format == "json":
+            print(json.dumps(report, indent=2))
+        else:
+            print_text_report(report)
+        return 0
+    except BootstrapError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
