@@ -142,6 +142,31 @@ In Xcode, add `https://github.com/faberlang/apple.git` via **File → Add Packag
 
 Runs `swift test` on macOS, Swift 6 strict-concurrency SDK checks for macOS, iOS (`iphoneos`), and iOS Simulator (`iphonesimulator`), and (when `faber` is installed) `faber check` on `src/*.fab` and `examples/hello-apple`.
 
+### Pinned Toolchain Bootstrap
+
+`scripta/toolchain.lock.json` pins exact published release archives, SHA-256 digests, and HIR schema version from [`faberlang/releases`](https://github.com/faberlang/releases). `scripta/bootstrap-toolchain` downloads (or reuses cached) archives, verifies SHA-256 digests before extraction and on extracted binaries, isolates plugin discovery from your local `~/.faber` and rolling channels, and checks the `faber` + `faber-emit-swift` pair compatibility:
+
+```bash
+# Bootstrap the pinned toolchain and verify examples/hello-apple end-to-end
+./scripta/bootstrap-toolchain --verify-example
+
+# Emit Generated.swift to an explicit path and print a JSON report
+./scripta/bootstrap-toolchain --verify-example --emit-out /tmp/Generated.swift --format json
+
+# Run an arbitrary command with the isolated pinned toolchain
+./scripta/bootstrap-toolchain --exec -- faber check --package examples/hello-apple
+```
+
+- **Cache & isolation:** Downloads, extracted binaries (keyed by version and digest prefix), and the isolated `HOME` (including `faber`'s runtime cache) live under `--tools-dir` (default: `$FABER_TOOLS_DIR` or `.faber-tools/`, gitignored). Pre-installed plugins in `~/.faber/emitters` and rolling channels are never read or modified. Repeat runs reuse the warm cache while still verifying binary digests and plugin discovery. Pass `--offline` to forbid network downloads, or `--archive-dir <dir>` to extract from pre-downloaded release tarballs (still strictly digest-verified).
+- **Refreshing pins:** Inspect the candidate release assets and `.identity.json` receipts in `faberlang/releases`:
+  ```bash
+  gh release view faber-v<ver> -R faberlang/releases --json assets
+  gh release view faber-emit-swift-v<ver> -R faberlang/releases --json assets
+  curl -fsSL https://github.com/faberlang/releases/releases/download/faber-v<ver>/faber-v<ver>-aarch64-apple-darwin.identity.json
+  curl -fsSL https://github.com/faberlang/releases/releases/download/faber-emit-swift-v<ver>/faber-emit-swift-v<ver>-aarch64-apple-darwin.identity.json
+  ```
+  Update `version`, `tag`, `commit`, `asset`, `url`, `sha256`, `binarySha256`, `identityAsset`, `identitySha256`, and `schema.hir` / `hirSchema` / `protocolVersion` in `scripta/toolchain.lock.json`, then verify from a fresh `--tools-dir` with `./scripta/bootstrap-toolchain --tools-dir <fresh-dir> --verify-example`.
+
 ## License
 
 Dual-licensed under MIT ([LICENSE-MIT](LICENSE-MIT)) and Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)).
