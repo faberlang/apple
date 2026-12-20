@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FIXTURE_DIR="$ROOT/scripta/json-bench"
+KEEP_TEMP=0
+BENCH_ARGS=()
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripta/bench-json [options]
+
+Opt-in optimized benchmark comparing baseline FaberAppleJSON, a byte-exact
+Data-keyed bounded-byte-budget LRU cache prototype, and a parse-once batch
+prototype using isolated Swift fixtures compiled in release mode (-O).
+
+Does not modify production behavior and is not run by ./scripta/check.
+
+Options:
+  --iterations <N>           Timed iterations per workload (default: 120)
+  --warmup <N>               Warmup iterations per workload (default: 15)
+  --cache-budget-bytes <N>   LRU cache byte budget (default: 262144)
+  --format <text|json>       Output format (default: text)
+  --keep-temp                Print and retain the temporary build directory
+  -h, --help                 Show this help text
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --iterations|--warmup|--cache-budget-bytes|--format)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: $1 requires a value" >&2
+                exit 2
+            fi
+            BENCH_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --keep-temp)
+            KEEP_TEMP=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown flag '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ! command -v swift >/dev/null 2>&1; then
+    echo "ERROR: swift CLI not found in PATH" >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR: python3 CLI not found in PATH" >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d)"
+cleanup() {
+    if [[ "$KEEP_TEMP" -eq 1 ]]; then
+        echo "==> Keeping temporary directory: $TMP"
+    else
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP"
+    fi
+}
+trap cleanup EXIT
+
+PKG_DIR="$TMP/JSONBenchPackage"
+SRC_DIR="$PKG_DIR/Sources/JSONBench"
+SCRATCH_DIR="$TMP/swift-build"
+mkdir -p "$SRC_DIR"
+
+cp "$FIXTURE_DIR"/*.swift "$SRC_DIR/"
+
+PKG_ID="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')"
+cat > "$PKG_DIR/Package.swift" <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "JSONBenchRunner",
+    platforms: [
+        .macOS("15.0"),
+    ],
+    dependencies: [
+        .package(path: "$ROOT"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "JSONBench",
+            dependencies: [
+                .product(name: "FaberRuntime", package: "$PKG_ID"),
+                .product(name: "FaberApple", package: "$PKG_ID"),
+            ],
+            path: "Sources/JSONBench",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+    ]
+)
+EOF
+
+echo "==> Building and running JSONBench (Swift 6, -c release)"
+echo "==> Build command: swift run -c release --package-path <tmp>/JSONBenchPackage --scratch-path <tmp>/swift-build JSONBench${BENCH_ARGS:+ ${BENCH_ARGS[*]}}"
+swift run -c release \
+    --package-path "$PKG_DIR" \
+    --scratch-path "$SCRATCH_DIR" \
+    JSONBench "${BENCH_ARGS[@]}"

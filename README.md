@@ -202,6 +202,14 @@ To run the generated host probe directly (or verify negative controls for absent
 
 See [Tests/HostProbeFixture/README.md](Tests/HostProbeFixture/README.md) for how to add a route case.
 
+To run the opt-in JSON read benchmark (comparing baseline `FaberAppleJSON`, a byte-exact `Data`-keyed LRU cache prototype, and a parse-once batch prototype; not part of `./scripta/check`):
+
+```bash
+./scripta/bench-json --iterations 100 --warmup 15
+```
+
+See [docs/json-read-benchmark.md](docs/json-read-benchmark.md) for methodology, byte-parity checks, measured results, and the production decision.
+
 ### 3. Full iOS Simulator Round Trip (and CI)
 
 Running the full Simulator suite requires Xcode (`xcodebuild`), `xcrun simctl`, `xcodegen`, `python3`, and an installed iOS 18+ Simulator runtime with an available iPhone simulator device. No signing identities, provisioning profiles, or physical devices are required.
