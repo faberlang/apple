@@ -9,6 +9,9 @@ answer 'apple:fs/read_text_checked' (string path) external → string
 answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
 answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
 answer 'apple:ios/share' (list<string> args) external → string
+answer 'apple:ios/haptics/selection' () external → string
+answer 'apple:ios/haptics/impact' (string style) external → string
+answer 'apple:ios/haptics/notification' (string kind) external → string
 answer 'apple:keychain/get_checked' (list<string> args) external → bool
 answer 'apple:keychain/exists_checked' (list<string> args) external → bool
 answer 'apple:notify/get_status' (string callback_route) external → bool
@@ -45,6 +48,21 @@ fn share(
     string callback_route
 ) → string {
     return call 'apple:ios/share' ([id, scene_id, text, url, callback_route]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn haptics_selection() → string {
+    return call 'apple:ios/haptics/selection' ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn haptics_impact(string style) → string {
+    return call 'apple:ios/haptics/impact' (style) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn haptics_notification(string kind) → string {
+    return call 'apple:ios/haptics/notification' (kind) ⊥ "rejected\nhost_unavailable"
 }
 
 @ public

@@ -233,6 +233,11 @@ struct HostProbeCLI {
         if selectedCases.contains(where: { $0.name == "apple:ios/share" }) {
             verifyIOSShareMatrix(context: context, record: record)
         }
+        if selectedCases.contains(where: {
+            $0.name == "apple:ios/haptics/impact" || $0.name == "apple:ios/haptics/notification"
+        }) {
+            verifyIOSHapticsMatrix(context: context, record: record)
+        }
 
         if selectedCases.contains(where: {
             $0.name == "apple:app/subscribe_lifecycle" || $0.name == "apple:app/unsubscribe_lifecycle"
@@ -433,6 +438,64 @@ struct HostProbeCLI {
                         },
                         invokeAnswerRoute: {
                             guard let value = try FaberSermo.answer("@faberlang/apple-host-probe:share", opener: args) as? String else {
+                                throw ProbeError(message: "answer route did not return String")
+                            }
+                            return value
+                        },
+                        readResult: { sermo in
+                            try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:ios/haptics/impact",
+                shortRoute: "apple:ios/haptics/impact",
+                canonicalRoute: "@faberlang/apple:ios/haptics/impact",
+                answerRoute: "@faberlang/apple-host-probe:haptics_impact",
+                wrapperFallback: "rejected\nhost_unavailable",
+                wrongOpener: 42,
+                prepare: { _ in
+                    RouteProbeExecution(
+                        expected: "rejected\nunsupported",
+                        validOpener: "medium",
+                        invokeWrapper: {
+                            probe_haptics_impact(style: "medium")
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:haptics_impact",
+                                opener: "medium"
+                            ) as? String else {
+                                throw ProbeError(message: "answer route did not return String")
+                            }
+                            return value
+                        },
+                        readResult: { sermo in
+                            try sermo.readText()
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:ios/haptics/notification",
+                shortRoute: "apple:ios/haptics/notification",
+                canonicalRoute: "@faberlang/apple:ios/haptics/notification",
+                answerRoute: "@faberlang/apple-host-probe:haptics_notification",
+                wrapperFallback: "rejected\nhost_unavailable",
+                wrongOpener: 42,
+                prepare: { _ in
+                    RouteProbeExecution(
+                        expected: "rejected\nunsupported",
+                        validOpener: "success",
+                        invokeWrapper: {
+                            probe_haptics_notification(kind: "success")
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:haptics_notification",
+                                opener: "success"
+                            ) as? String else {
                                 throw ProbeError(message: "answer route did not return String")
                             }
                             return value
@@ -1532,6 +1595,138 @@ struct HostProbeCLI {
                 try expect(unsubOK, "\(pair.unsub) must return true")
                 let unsubAgain = try FaberSermo.open(pair.unsub, opener: pair.name).readBool()
                 try expect(!unsubAgain, "\(pair.unsub) repeat must return false")
+            }
+        }
+    }
+
+    private static func verifyIOSHapticsMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        record("apple:ios/haptics/selection :: generated-and-dynamic-matrix") {
+            // Absent host fails closed and wrapper fallback cannot match expected payload.
+            FaberSermo.reset()
+            faberInstallRoutes()
+            try expectFault(kind: "unavailable") {
+                _ = try FaberSermo.open("@faberlang/apple:ios/haptics/selection", opener: nil).readText()
+            }
+            try expectEqual(probe_haptics_selection(), "rejected\nhost_unavailable")
+
+            // Generated wrapper & answer route.
+            FaberSermo.reset()
+            faberInstallRoutes()
+            installFaberHost(context.host)
+            let genVal = probe_haptics_selection()
+            try expectEqual(genVal, "rejected\nunsupported")
+            guard let answerVal = try FaberSermo.answer(
+                "@faberlang/apple-host-probe:haptics_selection",
+                opener: nil
+            ) as? String else {
+                throw ProbeError(message: "haptics_selection answer route did not return String")
+            }
+            try expectEqual(answerVal, "rejected\nunsupported")
+
+            // Short and canonical dynamic dispatch + unknown route fault.
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:ios/haptics/selection", "@faberlang/apple:ios/haptics/selection"] {
+                let dynVal = try FaberSermo.open(route, opener: nil).readText()
+                try expectEqual(dynVal, "rejected\nunsupported")
+            }
+            try expectFault(kind: "unavailable") {
+                _ = try FaberSermo.open("@faberlang/apple:ios/haptics/selection_unknown", opener: nil).readText()
+            }
+        }
+
+        record("apple:ios/haptics/impact :: matrix-styles-and-malformed") {
+            let cases: [(style: String, expected: String)] = [
+                ("light", "rejected\nunsupported"),
+                ("medium", "rejected\nunsupported"),
+                ("heavy", "rejected\nunsupported"),
+                ("soft", "rejected\nunsupported"),
+                ("rigid", "rejected\nunsupported"),
+                ("", "rejected\ninvalid_style"),
+                ("LIGHT", "rejected\ninvalid_style"),
+                (" light", "rejected\ninvalid_style"),
+                ("unknown", "rejected\ninvalid_style"),
+                ("success", "rejected\ninvalid_style"),
+            ]
+            for entry in cases {
+                FaberSermo.reset()
+                faberInstallRoutes()
+                installFaberHost(context.host)
+                let genVal = probe_haptics_impact(style: entry.style)
+                try expectEqual(genVal, entry.expected)
+                guard let parsed = FaberAppleHapticsResult.parse(genVal) else {
+                    throw ProbeError(message: "impact(\(entry.style)): failed to parse \(String(reflecting: genVal))")
+                }
+                try expectEqual(parsed.wireValue, entry.expected)
+                guard let answerVal = try FaberSermo.answer(
+                    "@faberlang/apple-host-probe:haptics_impact",
+                    opener: entry.style
+                ) as? String else {
+                    throw ProbeError(message: "haptics_impact answer route did not return String")
+                }
+                try expectEqual(answerVal, entry.expected)
+
+                FaberSermo.reset()
+                context.host.install()
+                for route in ["apple:ios/haptics/impact", "@faberlang/apple:ios/haptics/impact"] {
+                    try expectEqual(try FaberSermo.open(route, opener: entry.style).readText(), entry.expected)
+                }
+            }
+
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:ios/haptics/impact", "@faberlang/apple:ios/haptics/impact"] {
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(route, opener: 42).readText()
+                }
+            }
+        }
+
+        record("apple:ios/haptics/notification :: matrix-kinds-and-malformed") {
+            let cases: [(kind: String, expected: String)] = [
+                ("success", "rejected\nunsupported"),
+                ("warning", "rejected\nunsupported"),
+                ("error", "rejected\nunsupported"),
+                ("", "rejected\ninvalid_style"),
+                ("SUCCESS", "rejected\ninvalid_style"),
+                (" error", "rejected\ninvalid_style"),
+                ("info", "rejected\ninvalid_style"),
+                ("medium", "rejected\ninvalid_style"),
+            ]
+            for entry in cases {
+                FaberSermo.reset()
+                faberInstallRoutes()
+                installFaberHost(context.host)
+                let genVal = probe_haptics_notification(kind: entry.kind)
+                try expectEqual(genVal, entry.expected)
+                guard let parsed = FaberAppleHapticsResult.parse(genVal) else {
+                    throw ProbeError(message: "notification(\(entry.kind)): failed to parse \(String(reflecting: genVal))")
+                }
+                try expectEqual(parsed.wireValue, entry.expected)
+                guard let answerVal = try FaberSermo.answer(
+                    "@faberlang/apple-host-probe:haptics_notification",
+                    opener: entry.kind
+                ) as? String else {
+                    throw ProbeError(message: "haptics_notification answer route did not return String")
+                }
+                try expectEqual(answerVal, entry.expected)
+
+                FaberSermo.reset()
+                context.host.install()
+                for route in ["apple:ios/haptics/notification", "@faberlang/apple:ios/haptics/notification"] {
+                    try expectEqual(try FaberSermo.open(route, opener: entry.kind).readText(), entry.expected)
+                }
+            }
+
+            FaberSermo.reset()
+            context.host.install()
+            for route in ["apple:ios/haptics/notification", "@faberlang/apple:ios/haptics/notification"] {
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(route, opener: 42).readText()
+                }
             }
         }
     }

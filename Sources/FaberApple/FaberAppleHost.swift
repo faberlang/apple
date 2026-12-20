@@ -792,6 +792,18 @@ open class FaberAppleHost: @unchecked Sendable {
         )
     }
 
+    open func apple_ios_haptics_selection() throws -> String {
+        FaberAppleHaptics.selection()
+    }
+
+    open func apple_ios_haptics_impact(_ style: String) throws -> String {
+        FaberAppleHaptics.impact(style)
+    }
+
+    open func apple_ios_haptics_notification(_ kind: String) throws -> String {
+        FaberAppleHaptics.notification(kind)
+    }
+
     // MARK: - Dynamic FaberSermo Dispatch
 
     /// Install this host directly onto `FaberSermo` for dynamic route dispatch.
@@ -1092,6 +1104,14 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:ios/share":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_ios_share(args)
+        case "apple:ios/haptics/selection":
+            return try apple_ios_haptics_selection()
+        case "apple:ios/haptics/impact":
+            let style: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_ios_haptics_impact(style)
+        case "apple:ios/haptics/notification":
+            let kind: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_ios_haptics_notification(kind)
         default:
             throw FaberSermoFault(kind: "unavailable", message: "unsupported ad route: \(route)")
         }

@@ -1,0 +1,30 @@
++++ toml
+locale = "en"
+
++++ faber
+# iOS haptic feedback (`apple:ios/haptics/*`), implemented by `FaberAppleHost` / `FaberAppleHaptics`.
+#
+# Returns `"accepted"` when the UIKit feedback generator was invoked on `@MainActor`,
+# or `"rejected\n<reason>"` for invalid styles, non-iOS platforms (`unsupported`),
+# or an unavailable host (`host_unavailable`).
+# Acceptance does not guarantee perceptible hardware feedback (for example on Simulator,
+# hardware without a Taptic Engine, muted/disabled haptics, or Low Power Mode).
+
+answer 'apple:ios/haptics/selection' () external → string
+answer 'apple:ios/haptics/impact' (string style) external → string
+answer 'apple:ios/haptics/notification' (string kind) external → string
+
+@ public
+fn selection() → string {
+    return call 'apple:ios/haptics/selection' ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn impact(string style) → string {
+    return call 'apple:ios/haptics/impact' (style) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn notification(string kind) → string {
+    return call 'apple:ios/haptics/notification' (kind) ⊥ "rejected\nhost_unavailable"
+}
