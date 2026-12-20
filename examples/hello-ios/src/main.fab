@@ -1,0 +1,92 @@
++++ toml
+locale = "en"
+
++++ faber
+# Public English package entry for hello-ios.
+# Host bindings and the SwiftUI shell are added in follow-up PRs.
+
+import from "./models"
+import from "./store"
+
+@ public
+fn new_store() → models.StoreState {
+    return store.new_store()
+}
+
+@ public
+fn load_store(string status, string text) → models.StoreState {
+    return store.apply_load(status, text)
+}
+
+@ public
+fn add_note(models.StoreState state, string title, string body) → models.StoreState {
+    return store.add_note(state, title, body)
+}
+
+@ public
+fn edit_note(models.StoreState state, int id, string title, string body) → models.StoreState {
+    let models.NoteEdit edit ← models.NoteEdit { id ← id, title ← title, body ← body }
+    return store.apply_edit(state, edit)
+}
+
+@ public
+fn delete_note(models.StoreState state, int id) → models.StoreState {
+    return store.delete_note(state, id)
+}
+
+@ public
+fn pending_save(models.StoreState state) → models.SaveIntent {
+    return store.save_intent(state)
+}
+
+@ public
+fn background_save(models.StoreState state) → models.SaveIntent {
+    return store.background_save_intent(state)
+}
+
+@ public
+fn acknowledge_write(models.StoreState state, int revision, bool ok, string error_message) → models.StoreState {
+    let models.WriteAck ack ← models.WriteAck { revision ← revision, ok ← ok, error_message ← error_message }
+    return store.apply_write_ack(state, ack)
+}
+
+@ public
+fn encode_notes(list<models.Note> notes) → string {
+    return store.encode_document(notes)
+}
+
+@ public
+fn decode_notes(string raw) → models.DecodeResult {
+    return store.decode_document(raw)
+}
+
++++ faber test
+import from "./models"
+
+describe "hello-ios entry" {
+    test "seed save promotes to Loaded and clears dirty state" {
+        let models.StoreState seeded ← load_store("missing", "")
+        assert seeded.load_state ≡ models.LOAD_SEEDED
+        let models.SaveIntent intent ← pending_save(seeded)
+        assert intent.requested
+        let models.StoreState saved ← acknowledge_write(seeded, intent.revision, true, "")
+        assert saved.load_state ≡ models.LOAD_LOADED
+        assert ¬saved.dirty
+        assert ¬pending_save(saved).requested
+    }
+
+    test "round-trips add, edit, background save, and reload" {
+        let models.StoreState initial ← load_store("ok", "")
+        assert ¬pending_save(initial).requested
+        let models.StoreState added ← add_note(initial, "Trip", "Pack charger\nand cables\t✓")
+        let models.StoreState edited ← edit_note(added, 1, "Trip ✈️", "Pack charger\nand cables\t✓")
+        let models.SaveIntent bg ← background_save(edited)
+        assert bg.requested
+        let models.StoreState reloaded ← load_store("ok", bg.payload)
+        assert reloaded.load_state ≡ models.LOAD_LOADED
+        assert ¬reloaded.dirty
+        assert reloaded.notes.length() ≡ 1
+        assert reloaded.notes[0].title ≡ "Trip ✈️"
+        assert reloaded.notes[0].body ≡ "Pack charger\nand cables\t✓"
+    }
+}

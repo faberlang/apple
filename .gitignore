@@ -6,3 +6,5 @@
 DerivedData/
 dist/
 target/
+examples/*/host/Generated*.swift
+examples/*/Generated*.swift

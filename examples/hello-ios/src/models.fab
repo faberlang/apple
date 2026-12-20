@@ -1,0 +1,118 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pure domain models for the hello-ios note store.
+
+@ public
+const string LOAD_UNLOADED = "unloaded"
+
+@ public
+const string LOAD_LOADED = "loaded"
+
+@ public
+const string LOAD_SEEDED = "seeded"
+
+@ public
+const string LOAD_ERROR = "error"
+
+@ public
+const string STATUS_OK = "ok"
+
+@ public
+const string STATUS_MISSING = "missing"
+
+@ public
+const string STATUS_ERROR = "error"
+
+@ public
+const string STATUS_UNKNOWN = "unknown"
+
+@ public
+class Note {
+    let int id
+    let string title
+    let string body
+}
+
+@ public
+class NoteEdit {
+    let int id
+    let string title
+    let string body
+}
+
+@ public
+class SaveIntent {
+    let bool requested
+    let int revision
+    let string payload
+}
+
+@ public
+class WriteAck {
+    let int revision
+    let bool ok
+    let string error_message
+}
+
+@ public
+class DecodeResult {
+    let bool ok
+    let list<Note> notes
+    let string error_message
+}
+
+@ public
+class StoreState {
+    let string load_state
+    let list<Note> notes
+    let int next_id
+    let bool dirty
+    let int revision
+    let int last_saved_revision
+    let string load_error
+    let string save_error
+}
+
+@ public
+fn parse_read_status(string raw) → string {
+    if raw ≡ STATUS_OK {
+        return STATUS_OK
+    }
+    if raw ≡ STATUS_MISSING {
+        return STATUS_MISSING
+    }
+    if raw ≡ STATUS_ERROR {
+        return STATUS_ERROR
+    }
+    return STATUS_UNKNOWN
+}
+
+@ public
+fn is_protected(StoreState state) → bool {
+    return state.load_state ≡ LOAD_ERROR
+}
+
+@ public
+fn can_edit(StoreState state) → bool {
+    return state.load_state ≡ LOAD_LOADED or state.load_state ≡ LOAD_SEEDED
+}
+
++++ faber test
+import from "./models"
+
+describe "models" {
+    test "parse_read_status recognizes exact tokens" {
+        assert models.parse_read_status("ok") ≡ models.STATUS_OK
+        assert models.parse_read_status("missing") ≡ models.STATUS_MISSING
+        assert models.parse_read_status("error") ≡ models.STATUS_ERROR
+    }
+
+    test "parse_read_status maps unknown tokens to unknown" {
+        assert models.parse_read_status("") ≡ models.STATUS_UNKNOWN
+        assert models.parse_read_status("OK") ≡ models.STATUS_UNKNOWN
+        assert models.parse_read_status("timeout") ≡ models.STATUS_UNKNOWN
+        assert models.parse_read_status("ok ") ≡ models.STATUS_UNKNOWN
+    }
+}
