@@ -1,0 +1,618 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pure lossless note record codec and state transitions for hello-ios.
+#
+# Wire format:
+#   - Valid empty document: "" (0 bytes)
+#   - Versioned document: "v1" followed by zero or more "\n"-separated rows
+#     (at most one trailing "\n" is accepted on decode)
+#   - Each row: "<id>\t<escaped_title>\t<escaped_body>"
+#     where <id> is a canonical non-negative ASCII integer (unique per document)
+#     and backslash escapes are strictly "\\", "\n", "\r", and "\t".
+
+import from "./models"
+
+const string FORMAT_VERSION = "v1"
+const int MAX_ID_SAFE_STEP = 922337203685477580
+
+class FieldDecode {
+    let bool ok
+    let string value
+    let string error_message
+}
+
+class IdDecode {
+    let bool ok
+    let int value
+    let string error_message
+}
+
+@ public
+fn encode_field(string value) → string {
+    mut list<string> parts ← empty
+    for from value let scalar {
+        let string ch ← "§"(scalar)
+        if ch ≡ "\\" {
+            parts.append("\\\\")
+        }
+        elif ch ≡ "\n" {
+            parts.append("\\n")
+        }
+        elif ch ≡ "\r" {
+            parts.append("\\r")
+        }
+        elif ch ≡ "\t" {
+            parts.append("\\t")
+        }
+        else {
+            parts.append(ch)
+        }
+    }
+    return parts.join("")
+}
+
+fn decode_escape(string esc) → FieldDecode {
+    if esc ≡ "\\" {
+        return FieldDecode { ok ← true, value ← "\\", error_message ← "" }
+    }
+    if esc ≡ "n" {
+        return FieldDecode { ok ← true, value ← "\n", error_message ← "" }
+    }
+    if esc ≡ "r" {
+        return FieldDecode { ok ← true, value ← "\r", error_message ← "" }
+    }
+    if esc ≡ "t" {
+        return FieldDecode { ok ← true, value ← "\t", error_message ← "" }
+    }
+    return FieldDecode { ok ← false, value ← "", error_message ← "unknown escape sequence" }
+}
+
+fn decode_field(string raw) → FieldDecode {
+    mut list<string> parts ← empty
+    mut bool escaping ← false
+    for from raw let scalar {
+        let string ch ← "§"(scalar)
+        if ch ≡ "\r" or ch ≡ "\n" or ch ≡ "\t" {
+            return FieldDecode { ok ← false, value ← "", error_message ← "raw control delimiter in field" }
+        }
+        if escaping {
+            let FieldDecode step ← decode_escape(ch)
+            if ¬ step.ok {
+                return step
+            }
+            parts.append(step.value)
+            escaping ← false
+        }
+        elif ch ≡ "\\" {
+            escaping ← true
+        }
+        else {
+            parts.append(ch)
+        }
+    }
+    if escaping {
+        return FieldDecode { ok ← false, value ← "", error_message ← "dangling escape sequence" }
+    }
+    return FieldDecode { ok ← true, value ← parts.join(""), error_message ← "" }
+}
+
+fn ascii_digit(string ch) → int {
+    if ch ≡ "0" {
+        return 0
+    }
+    if ch ≡ "1" {
+        return 1
+    }
+    if ch ≡ "2" {
+        return 2
+    }
+    if ch ≡ "3" {
+        return 3
+    }
+    if ch ≡ "4" {
+        return 4
+    }
+    if ch ≡ "5" {
+        return 5
+    }
+    if ch ≡ "6" {
+        return 6
+    }
+    if ch ≡ "7" {
+        return 7
+    }
+    if ch ≡ "8" {
+        return 8
+    }
+    if ch ≡ "9" {
+        return 9
+    }
+    return -1
+}
+
+fn decode_id(string raw) → IdDecode {
+    if raw.length() ≡ 0 {
+        return IdDecode { ok ← false, value ← 0, error_message ← "empty note id" }
+    }
+    mut int acc ← 0
+    for from raw let scalar {
+        let int d ← ascii_digit("§"(scalar))
+        if d ≺ 0 {
+            return IdDecode { ok ← false, value ← 0, error_message ← "non-digit note id" }
+        }
+        if acc ≻ MAX_ID_SAFE_STEP {
+            return IdDecode { ok ← false, value ← 0, error_message ← "note id overflow" }
+        }
+        acc ← acc * 10 + d
+    }
+    return IdDecode { ok ← true, value ← acc, error_message ← "" }
+}
+
+fn has_id(list<models.Note> notes, int id) → bool {
+    for from notes let note {
+        if note.id ≡ id {
+            return true
+        }
+    }
+    return false
+}
+
+fn compute_next_id(list<models.Note> notes) → int {
+    mut int next_id ← 1
+    for from notes let note {
+        if note.id ≽ next_id {
+            next_id ← note.id + 1
+        }
+    }
+    return next_id
+}
+
+@ public
+fn encode_document(list<models.Note> notes) → string {
+    if notes.length() ≡ 0 {
+        return ""
+    }
+    mut list<string> lines ← empty
+    lines.append(FORMAT_VERSION)
+    for from notes let note {
+        let string row ← "§\t§\t§"(note.id, encode_field(note.title), encode_field(note.body))
+        lines.append(row)
+    }
+    return lines.join("\n")
+}
+
+fn decode_failed(string message) → models.DecodeResult {
+    let list<models.Note> none_notes ← empty
+    return models.DecodeResult { ok ← false, notes ← none_notes, error_message ← message }
+}
+
+class RowDecode {
+    let bool ok
+    let models.Note note
+    let string error_message
+}
+
+fn row_failed(string message) → RowDecode {
+    return RowDecode { ok ← false, note ← models.Note { id ← 0, title ← "", body ← "" }, error_message ← message }
+}
+
+fn decode_row(string row, list<models.Note> existing, int line_no) → RowDecode {
+    if row ≡ "" {
+        return row_failed("empty row at line §"(line_no))
+    }
+    let list<string> fields ← row.split("\t")
+    if fields.length() ≢ 3 {
+        return row_failed("expected 3 fields at line §"(line_no))
+    }
+    let IdDecode id_res ← decode_id(fields[0])
+    if ¬ id_res.ok {
+        return row_failed("invalid id at line §: §"(line_no, id_res.error_message))
+    }
+    if has_id(existing, id_res.value) {
+        return row_failed("duplicate note id § at line §"(id_res.value, line_no))
+    }
+    let FieldDecode title_res ← decode_field(fields[1])
+    if ¬ title_res.ok {
+        return row_failed("invalid title at line §: §"(line_no, title_res.error_message))
+    }
+    let FieldDecode body_res ← decode_field(fields[2])
+    if ¬ body_res.ok {
+        return row_failed("invalid body at line §: §"(line_no, body_res.error_message))
+    }
+    return RowDecode { ok ← true, note ← models.Note { id ← id_res.value, title ← title_res.value, body ← body_res.value }, error_message ← "" }
+}
+
+fn strip_trailing_newline(string raw) → string {
+    if raw.ends_with("\n") {
+        let int raw_len ← raw.length()
+        if raw_len ≻ 0 {
+            return raw.slice(0, raw_len - 1) ⊥ ""
+        }
+    }
+    return raw
+}
+
+@ public
+fn decode_document(string raw) → models.DecodeResult {
+    if raw ≡ "" {
+        let list<models.Note> empty_notes ← empty
+        return models.DecodeResult { ok ← true, notes ← empty_notes, error_message ← "" }
+    }
+
+    let string trimmed ← strip_trailing_newline(raw)
+    let list<string> lines ← trimmed.split("\n")
+    if lines.length() ≡ 0 or lines[0] ≢ FORMAT_VERSION {
+        return decode_failed("unsupported or missing format header")
+    }
+
+    mut list<models.Note> notes ← empty
+    let int line_count ← lines.length()
+    for range 1 ‥ line_count let row_idx {
+        let RowDecode row_res ← decode_row(lines[row_idx], notes, row_idx + 1)
+        if ¬ row_res.ok {
+            return decode_failed(row_res.error_message)
+        }
+        notes.append(row_res.note)
+    }
+
+    return models.DecodeResult { ok ← true, notes ← notes, error_message ← "" }
+}
+
+@ public
+fn default_seed_notes() → list<models.Note> {
+    mut list<models.Note> notes ← empty
+    notes.append(models.Note { id ← 1, title ← "Welcome", body ← "Notes stored locally." })
+    return notes
+}
+
+@ public
+fn new_store() → models.StoreState {
+    let list<models.Note> empty_notes ← empty
+    return models.StoreState { load_state ← models.LOAD_UNLOADED, notes ← empty_notes, next_id ← 1, dirty ← false, revision ← 0, last_saved_revision ← 0, load_error ← "", save_error ← "" }
+}
+
+fn protected_error_state(string message) → models.StoreState {
+    let list<models.Note> empty_notes ← empty
+    return models.StoreState { load_state ← models.LOAD_ERROR, notes ← empty_notes, next_id ← 1, dirty ← false, revision ← 0, last_saved_revision ← 0, load_error ← message, save_error ← "" }
+}
+
+@ public
+fn apply_load(string raw_status, string text) → models.StoreState {
+    let string status ← models.parse_read_status(raw_status)
+    if status ≡ models.STATUS_MISSING {
+        let list<models.Note> seeded ← default_seed_notes()
+        return models.StoreState { load_state ← models.LOAD_SEEDED, notes ← seeded, next_id ← compute_next_id(seeded), dirty ← true, revision ← 1, last_saved_revision ← 0, load_error ← "", save_error ← "" }
+    }
+    if status ≡ models.STATUS_OK {
+        let models.DecodeResult decoded ← decode_document(text)
+        if ¬ decoded.ok {
+            return protected_error_state("malformed store: §"(decoded.error_message))
+        }
+        return models.StoreState { load_state ← models.LOAD_LOADED, notes ← decoded.notes, next_id ← compute_next_id(decoded.notes), dirty ← false, revision ← 0, last_saved_revision ← 0, load_error ← "", save_error ← "" }
+    }
+    if status ≡ models.STATUS_ERROR {
+        if text.length() ≻ 0 {
+            return protected_error_state("read failed: §"(text))
+        }
+        return protected_error_state("read failed")
+    }
+    return protected_error_state(«unknown read status: "§"»(raw_status))
+}
+
+@ public
+fn save_intent(models.StoreState state) → models.SaveIntent {
+    if ¬ models.can_edit(state) or ¬ state.dirty {
+        return models.SaveIntent { requested ← false, revision ← state.revision, payload ← "" }
+    }
+    return models.SaveIntent { requested ← true, revision ← state.revision, payload ← encode_document(state.notes) }
+}
+
+@ public
+fn background_save_intent(models.StoreState state) → models.SaveIntent {
+    return save_intent(state)
+}
+
+@ public
+fn apply_edit(models.StoreState state, models.NoteEdit edit) → models.StoreState {
+    if ¬ models.can_edit(state) {
+        return state
+    }
+    mut bool found ← false
+    mut bool changed ← false
+    mut list<models.Note> next_notes ← empty
+    for from state.notes let note {
+        if note.id ≡ edit.id {
+            found ← true
+            if note.title ≢ edit.title or note.body ≢ edit.body {
+                changed ← true
+                next_notes.append(models.Note { id ← note.id, title ← edit.title, body ← edit.body })
+            }
+            else {
+                next_notes.append(note)
+            }
+        }
+        else {
+            next_notes.append(note)
+        }
+    }
+    if ¬ found or ¬ changed {
+        return state
+    }
+    return models.StoreState { load_state ← state.load_state, notes ← next_notes, next_id ← state.next_id, dirty ← true, revision ← state.revision + 1, last_saved_revision ← state.last_saved_revision, load_error ← "", save_error ← "" }
+}
+
+@ public
+fn add_note(models.StoreState state, string title, string body) → models.StoreState {
+    if ¬ models.can_edit(state) {
+        return state
+    }
+    mut list<models.Note> next_notes ← copy state.notes
+    next_notes.append(models.Note { id ← state.next_id, title ← title, body ← body })
+    return models.StoreState { load_state ← state.load_state, notes ← next_notes, next_id ← state.next_id + 1, dirty ← true, revision ← state.revision + 1, last_saved_revision ← state.last_saved_revision, load_error ← "", save_error ← "" }
+}
+
+@ public
+fn delete_note(models.StoreState state, int id) → models.StoreState {
+    if ¬ models.can_edit(state) {
+        return state
+    }
+    mut bool removed ← false
+    mut list<models.Note> next_notes ← empty
+    for from state.notes let note {
+        if note.id ≡ id {
+            removed ← true
+        }
+        else {
+            next_notes.append(note)
+        }
+    }
+    if ¬ removed {
+        return state
+    }
+    return models.StoreState { load_state ← state.load_state, notes ← next_notes, next_id ← state.next_id, dirty ← true, revision ← state.revision + 1, last_saved_revision ← state.last_saved_revision, load_error ← "", save_error ← "" }
+}
+
+@ public
+fn apply_write_ack(models.StoreState state, models.WriteAck ack) → models.StoreState {
+    if ¬ models.can_edit(state) {
+        return state
+    }
+    if ack.revision ≼ 0 or ack.revision ≻ state.revision {
+        return state
+    }
+    if ack.revision ≼ state.last_saved_revision {
+        return state
+    }
+    if ack.ok {
+        let int saved_rev ← ack.revision
+        let bool still_dirty ← state.revision ≻ saved_rev
+        let string next_load_state ← when state.load_state ≡ models.LOAD_SEEDED and ¬ still_dirty then models.LOAD_LOADED else state.load_state
+        return models.StoreState { load_state ← next_load_state, notes ← state.notes, next_id ← state.next_id, dirty ← still_dirty, revision ← state.revision, last_saved_revision ← saved_rev, load_error ← "", save_error ← "" }
+    }
+    let string err ← when ack.error_message.length() ≻ 0 then ack.error_message else "write failed"
+    return models.StoreState { load_state ← state.load_state, notes ← state.notes, next_id ← state.next_id, dirty ← state.dirty, revision ← state.revision, last_saved_revision ← state.last_saved_revision, load_error ← "", save_error ← err }
+}
+
++++ faber test
+import from "./models"
+
+describe "codec" {
+    test "unicode and delimiter round-trip is lossless" {
+        mut list<models.Note> notes ← empty
+        notes.append(models.Note {
+            id ← 1,
+            title ← "Café 日本語 🚀",
+            body ← "line 1\nline 2\ttab\rcr\\slash\\nliteral\n«quotes» §"
+        })
+        notes.append(models.Note {
+            id ← 42,
+            title ← "",
+            body ← "   "
+        })
+        let string encoded ← encode_document(notes)
+        let models.DecodeResult decoded ← decode_document(encoded)
+        assert decoded.ok
+        assert decoded.notes.length() ≡ 2
+        assert decoded.notes[0].id ≡ 1
+        assert decoded.notes[0].title ≡ "Café 日本語 🚀"
+        assert decoded.notes[0].body ≡ "line 1\nline 2\ttab\rcr\\slash\\nliteral\n«quotes» §"
+        assert decoded.notes[1].id ≡ 42
+        assert decoded.notes[1].title ≡ ""
+        assert decoded.notes[1].body ≡ "   "
+    }
+
+    test "mixed valid and malformed rows reject entire document" {
+        let string bad_escape ← "v1\n1\tGood\tBody\n2\tBad\\x\tBody"
+        let models.DecodeResult r1 ← decode_document(bad_escape)
+        assert ¬r1.ok
+        assert r1.notes.length() ≡ 0
+
+        let string bad_cols ← "v1\n1\tGood\tBody\n2\tMissingCol"
+        let models.DecodeResult r2 ← decode_document(bad_cols)
+        assert ¬r2.ok
+        assert r2.notes.length() ≡ 0
+
+        let string dup_id ← "v1\n1\tFirst\tBody\n1\tSecond\tBody"
+        let models.DecodeResult r3 ← decode_document(dup_id)
+        assert ¬r3.ok
+        assert r3.notes.length() ≡ 0
+
+        let string bad_id ← "v1\n1\tGood\tBody\n-2\tNeg\tBody"
+        let models.DecodeResult r4 ← decode_document(bad_id)
+        assert ¬r4.ok
+        assert r4.notes.length() ≡ 0
+
+        let string stray_cr ← "v1\n1\tGood\tBody\n2\tHas\rCR\tBody"
+        let models.DecodeResult r5 ← decode_document(stray_cr)
+        assert ¬r5.ok
+        assert r5.notes.length() ≡ 0
+    }
+
+    test "blank lines and bad headers are rejected" {
+        assert ¬decode_document("\n").ok
+        assert ¬decode_document("v1\n\n").ok
+        assert ¬decode_document("v2\n1\tTitle\tBody").ok
+        assert ¬decode_document("1\tTitle\tBody").ok
+        assert ¬decode_document("v1\n1\tTitle\tBody\n\n2\tA\tB").ok
+    }
+
+    test "single trailing newline decodes cleanly" {
+        let models.DecodeResult r ← decode_document("v1\n1\tTitle\tBody\n")
+        assert r.ok
+        assert r.notes.length() ≡ 1
+        assert r.notes[0].title ≡ "Title"
+        assert r.notes[0].body ≡ "Body"
+    }
+
+    test "empty document encodes to empty string and decodes cleanly" {
+        let list<models.Note> empty_notes ← empty
+        assert encode_document(empty_notes) ≡ ""
+        let models.DecodeResult r ← decode_document("")
+        assert r.ok
+        assert r.notes.length() ≡ 0
+    }
+}
+
+describe "load semantics" {
+    test "confirmed missing seeds default note and requests write" {
+        let models.StoreState state ← apply_load("missing", "")
+        assert state.load_state ≡ models.LOAD_SEEDED
+        assert state.notes.length() ≡ 1
+        assert state.dirty
+        let models.SaveIntent intent ← save_intent(state)
+        assert intent.requested
+        assert intent.revision ≡ 1
+        assert intent.payload.length() ≻ 0
+    }
+
+    test "valid empty does not seed and never requests write" {
+        let models.StoreState state ← apply_load("ok", "")
+        assert state.load_state ≡ models.LOAD_LOADED
+        assert state.notes.length() ≡ 0
+        assert ¬state.dirty
+        let models.SaveIntent intent ← save_intent(state)
+        assert ¬intent.requested
+    }
+
+    test "clean non-empty load never requests write" {
+        let string raw ← "v1\n7\tSaved\tClean content"
+        let models.StoreState state ← apply_load("ok", raw)
+        assert state.load_state ≡ models.LOAD_LOADED
+        assert state.notes.length() ≡ 1
+        assert state.next_id ≡ 8
+        assert ¬state.dirty
+        assert ¬save_intent(state).requested
+        assert ¬background_save_intent(state).requested
+    }
+
+    test "malformed load enters protected error state" {
+        let models.StoreState state ← apply_load("ok", "v1\n1\tValid\tRow\n2\tBad\\q\tRow")
+        assert models.is_protected(state)
+        assert state.notes.length() ≡ 0
+        assert ¬state.dirty
+        assert state.load_error.length() ≻ 0
+        assert ¬save_intent(state).requested
+    }
+
+    test "read failure enters protected error state without seeding" {
+        let models.StoreState state ← apply_load("error", "permission denied")
+        assert models.is_protected(state)
+        assert state.notes.length() ≡ 0
+        assert ¬state.dirty
+        assert state.load_error.length() ≻ 0
+        assert ¬save_intent(state).requested
+    }
+
+    test "unknown status enters protected error state without seeding" {
+        let models.StoreState state ← apply_load("weird_status", "")
+        assert models.is_protected(state)
+        assert state.notes.length() ≡ 0
+        assert ¬state.dirty
+        assert state.load_error.length() ≻ 0
+        assert ¬save_intent(state).requested
+    }
+}
+
+describe "dirty and write acknowledgement" {
+    test "real edit dirties store while no-op edit stays clean" {
+        let models.StoreState loaded ← apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.StoreState same ← apply_edit(loaded, models.NoteEdit { id ← 1, title ← "Title", body ← "Body" })
+        assert ¬same.dirty
+        assert ¬save_intent(same).requested
+
+        let models.StoreState edited ← apply_edit(same, models.NoteEdit { id ← 1, title ← "Title", body ← "Updated" })
+        assert edited.dirty
+        assert edited.revision ≡ 1
+        let models.SaveIntent intent ← save_intent(edited)
+        assert intent.requested
+        assert intent.revision ≡ 1
+        assert decode_document(intent.payload).notes[0].body ≡ "Updated"
+    }
+
+    test "failed write keeps dirty state and retries with same payload" {
+        let models.StoreState loaded ← apply_load("ok", "v1\n1\tTitle\tBody")
+        let models.StoreState edited ← apply_edit(loaded, models.NoteEdit { id ← 1, title ← "Title", body ← "New" })
+        let models.SaveIntent first_intent ← save_intent(edited)
+        let models.StoreState failed ← apply_write_ack(edited, models.WriteAck {
+            revision ← first_intent.revision,
+            ok ← false,
+            error_message ← "disk full"
+        })
+        assert failed.dirty
+        assert failed.save_error ≡ "disk full"
+        let models.SaveIntent retry_intent ← save_intent(failed)
+        assert retry_intent.requested
+        assert retry_intent.revision ≡ first_intent.revision
+        assert retry_intent.payload ≡ first_intent.payload
+
+        let models.StoreState saved ← apply_write_ack(failed, models.WriteAck {
+            revision ← retry_intent.revision,
+            ok ← true,
+            error_message ← ""
+        })
+        assert ¬saved.dirty
+        assert saved.save_error ≡ ""
+        assert ¬save_intent(saved).requested
+    }
+
+    test "edits and background events after failed load cannot replace source" {
+        let models.StoreState failed ← apply_load("error", "EACCES")
+        let models.StoreState after_add ← add_note(failed, "Draft", "Must not overwrite")
+        let models.StoreState after_edit ← apply_edit(after_add, models.NoteEdit { id ← 1, title ← "X", body ← "Y" })
+        let models.StoreState after_del ← delete_note(after_edit, 1)
+        let models.StoreState after_ack ← apply_write_ack(after_del, models.WriteAck {
+            revision ← 1,
+            ok ← true,
+            error_message ← ""
+        })
+        assert models.is_protected(after_ack)
+        assert after_ack.notes.length() ≡ 0
+        assert ¬after_ack.dirty
+        assert ¬save_intent(after_ack).requested
+        assert ¬background_save_intent(after_ack).requested
+    }
+
+    test "stale write ack does not clear newer edit" {
+        let models.StoreState loaded ← apply_load("ok", "v1\n1\tTitle\tV0")
+        let models.StoreState edit1 ← apply_edit(loaded, models.NoteEdit { id ← 1, title ← "Title", body ← "V1" })
+        let models.StoreState edit2 ← apply_edit(edit1, models.NoteEdit { id ← 1, title ← "Title", body ← "V2" })
+        let models.StoreState after_old_ack ← apply_write_ack(edit2, models.WriteAck {
+            revision ← edit1.revision,
+            ok ← true,
+            error_message ← ""
+        })
+        assert after_old_ack.dirty
+        assert after_old_ack.last_saved_revision ≡ edit1.revision
+        assert save_intent(after_old_ack).requested
+        assert save_intent(after_old_ack).revision ≡ edit2.revision
+
+        let models.StoreState after_stale_fail ← apply_write_ack(after_old_ack, models.WriteAck {
+            revision ← edit1.revision,
+            ok ← false,
+            error_message ← "late error"
+        })
+        assert after_stale_fail.save_error ≡ ""
+    }
+}
