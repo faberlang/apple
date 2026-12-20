@@ -2,9 +2,6 @@ import Foundation
 import FaberApple
 import FaberRuntime
 
-/// Confirm the real `FaberAppleHost` satisfies the generated minimal `FaberHost` contract directly.
-extension FaberAppleHost: FaberHost {}
-
 /// Spy subclass of `FaberAppleHost` that uses a temporary storage root and isolated UserDefaults
 /// suite, counts timer starts/stops and file writes, and allows injecting deterministic host faults.
 final class RecordingAppleHost: FaberAppleHost, @unchecked Sendable {
@@ -517,6 +514,185 @@ private func runAllChecks() throws {
             RunLoop.main.run(until: Date().addingTimeInterval(0.02))
         }
         try expectEqual(session_snapshot(session: session).tick_count, stoppedTicks, "ticks must stop after backgrounding")
+    }
+
+    // 7. Store bootstrap-once, view recreation, two independent observers, and single-token removal.
+    runCase("store-bootstrap-once-view-recreation-and-two-observers") { root, host, _ in
+        let expectedPath = root
+            .appendingPathComponent(APP_STORAGE_DIR, isDirectory: true)
+            .appendingPathComponent(NOTES_FILENAME).path
+        let fileURL = URL(fileURLWithPath: expectedPath)
+
+        // Reset only the harness's global state before exercising the non-resetting store bootstrap.
+        FaberSermo.reset()
+        FaberAppleEvents.removeAllUIInvalidationObservers()
+
+        var installCalls = 0
+        let bootstrap = HelloIOSProcessBootstrap {
+            installCalls += 1
+            faberInstallRoutes()
+            installFaberHost(host)
+        }
+
+        let store = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
+
+        // Simulate repeated init / view recreations touching the shared store.
+        store.prepare()
+        store.prepare()
+        store.prepare()
+        try expectEqual(bootstrap.installCount, 1, "bootstrap must install once across repeated prepare()")
+        try expectEqual(installCalls, 1, "Sermo routes/host must install strictly once")
+        try expect(store.isObserving, "store must hold an active observer token")
+        let storeToken = store.activeObserverToken
+        try expect(storeToken != nil, "store observer token must be non-nil")
+
+        // Real initial scenePhase delivery starts session once and starts heartbeat-1.
+        store.handleScenePhase("active")
+        try expectEqual(bootstrap.installCount, 1, "initial phase must not reinstall Sermo")
+        try expectEqual(installCalls, 1, "initial phase must not reinstall Sermo")
+        try expectEqual(store.sessionStartCount, 1, "initial phase must start session once")
+        try expectEqual(store.phaseDeliveryCount, 1)
+        try expectEqual(store.loadState, Models.LOAD_SEEDED)
+        try expect(store.dirty, "seeded store must be dirty")
+        try expectEqual(store.noteCount, 1)
+        try expectEqual(store.tickCount, 0)
+        try expectEqual(host.startedTimers.map(\.name), ["heartbeat-1"])
+        try expectEqual(store.activeObserverToken, storeToken, "token must remain stable across initial phase")
+
+        // Simulate view recreation and duplicate active phase delivery.
+        store.prepare()
+        store.handleScenePhase("active")
+        try expectEqual(bootstrap.installCount, 1, "view recreation must not reinstall Sermo")
+        try expectEqual(installCalls, 1, "view recreation must not reinstall Sermo")
+        try expectEqual(store.sessionStartCount, 1, "duplicate active must not duplicate session start")
+        try expectEqual(host.startedTimers.map(\.name), ["heartbeat-1"], "duplicate active must not duplicate timer start")
+        try expectEqual(store.activeObserverToken, storeToken, "duplicate prepare must not leak or replace token")
+
+        // Attach a second independent observer token.
+        let secondObserver = InvalidationCounter()
+        let secondToken = FaberAppleEvents.addUIInvalidationObserver { topic in
+            secondObserver.record(topic)
+        }
+        try expect(secondToken != storeToken, "each observer must receive a distinct UUID token")
+
+        // Both observers receive tick invalidations without reinstalling Sermo.
+        bootstrap.installIfNeeded()
+        try expectEqual(installCalls, 1, "second observer must not trigger Sermo reinstall")
+        let storeInvBeforeTick1 = store.invalidationCount
+        FaberAppleEvents.dispatch(route: TICK_ROUTE, payload: "heartbeat-1")
+        try expectEqual(store.tickCount, 1, "first tick updates live count")
+        try expectEqual(store.invalidationCount, storeInvBeforeTick1 + 1, "store observer received tick")
+        try expectEqual(secondObserver.topics, ["tick"], "second observer received tick")
+
+        // Remove only the store's token; the second observer must keep receiving notifications.
+        store.teardown()
+        try expect(!store.isObserving, "teardown must detach store observer")
+        try expect(store.activeObserverToken == nil, "teardown must clear store token")
+        store.teardown() // idempotent
+
+        let storeInvAfterTeardown = store.invalidationCount
+        FaberAppleEvents.dispatch(route: TICK_ROUTE, payload: "heartbeat-1")
+        try expectEqual(store.invalidationCount, storeInvAfterTeardown, "torn-down store must stop receiving invalidations")
+        try expectEqual(secondObserver.topics, ["tick", "tick"], "second observer must remain undisturbed after removing store token")
+
+        // Re-attach the store observer, then remove the second token; the store must keep receiving notifications.
+        store.startObserving()
+        try expect(store.isObserving)
+        try expect(store.activeObserverToken != secondToken)
+        FaberAppleEvents.removeUIInvalidationObserver(secondToken)
+
+        let storeInvBeforeTick3 = store.invalidationCount
+        FaberAppleEvents.dispatch(route: TICK_ROUTE, payload: "heartbeat-1")
+        try expectEqual(store.invalidationCount, storeInvBeforeTick3 + 1, "store observer must remain undisturbed after removing second token")
+        try expectEqual(store.tickCount, 3, "store tick count reflects all accepted ticks")
+        try expectEqual(secondObserver.count, 2, "removed second observer must stop receiving invalidations")
+
+        // Verify edit, durable save acknowledgement, background flush, and resume through store.
+        store.editNote(id: 1, title: "Edited", body: "Saved explicitly")
+        try expect(store.dirty)
+        try expectEqual(store.revision, 2)
+        store.save()
+        try expect(!store.dirty)
+        try expectEqual(store.loadState, Models.LOAD_LOADED)
+        try expectEqual(store.lastSavedRevision, 2)
+        try expectEqual(store.saveError, "")
+        try expect(FileManager.default.fileExists(atPath: expectedPath))
+
+        store.editNote(id: 1, title: "Edited", body: "Flushed on background")
+        try expect(store.dirty)
+        try expectEqual(store.revision, 3)
+        store.handleScenePhase("background")
+        try expectEqual(host.stoppedTimers, ["heartbeat-1"])
+        try expect(!store.timerRunning)
+        try expect(!store.dirty, "background transition must flush dirty edits via Faber core")
+        try expectEqual(store.lastSavedRevision, 3)
+        let flushedContent = try String(contentsOf: fileURL, encoding: .utf8)
+        try expect(flushedContent.contains("Flushed on background"), "persisted file must contain flushed edit")
+
+        store.handleScenePhase("active")
+        try expectEqual(host.startedTimers.map(\.name), ["heartbeat-1", "heartbeat-2"])
+        try expect(store.timerRunning)
+        try expectEqual(store.tickCount, 3, "resume must preserve tick count")
+
+        // Verify a second temporary store sharing the same bootstrap releases without reinstalling or leaking.
+        weak var weakTempStore: HelloIOSStore?
+        do {
+            let tempStore = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
+            weakTempStore = tempStore
+            tempStore.startObserving()
+            try expect(tempStore.activeObserverToken != nil)
+            try expectEqual(bootstrap.installCount, 1, "second store sharing bootstrap must not reinstall Sermo")
+        }
+        try expect(weakTempStore == nil, "released temporary store must not leak")
+
+        let thirdObserver = InvalidationCounter()
+        let thirdToken = FaberAppleEvents.addUIInvalidationObserver { topic in
+            thirdObserver.record(topic)
+        }
+        FaberAppleEvents.notifyUI(topic: "post-release")
+        try expectEqual(thirdObserver.topics, ["post-release"])
+        FaberAppleEvents.removeUIInvalidationObserver(thirdToken)
+
+        store.teardown()
+    }
+
+    // 8. Store surfaces protected-load error, blocks edits/writes, and preserves exact bytes.
+    runCase("store-protected-load-error-blocks-edits-and-preserves-bytes") { root, host, _ in
+        let fileURL = root
+            .appendingPathComponent(APP_STORAGE_DIR, isDirectory: true)
+            .appendingPathComponent(NOTES_FILENAME)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let corruptBytes = Data([0xff, 0xfe, 0x00, 0x80, 0xc3, 0x28])
+        try corruptBytes.write(to: fileURL)
+
+        var installCalls = 0
+        let bootstrap = HelloIOSProcessBootstrap {
+            installCalls += 1
+            faberInstallRoutes()
+            installFaberHost(host)
+        }
+
+        let store = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
+        store.handleScenePhase("inactive")
+
+        try expectEqual(installCalls, 1)
+        try expect(store.isProtected, "corrupt file must enter protected state")
+        try expect(!store.canEdit, "protected state must disable editing")
+        try expectEqual(store.loadState, Models.LOAD_ERROR)
+        try expect(!store.loadError.isEmpty, "protected state must expose loadError")
+        try expect(!store.dirty)
+        try expectEqual(store.saveStatusSummary, "Protected · read-only")
+
+        store.addNote(title: "Blocked", body: "Should not persist")
+        store.editNote(id: 1, title: "Blocked", body: "Should not persist")
+        store.deleteNote(id: 1)
+        store.save()
+        store.handleScenePhase("background")
+
+        try expectEqual(host.writePaths.count, 0, "protected store must emit zero writes")
+        try expectEqual(try Data(contentsOf: fileURL), corruptBytes, "exact corrupt bytes must remain preserved")
+
+        store.teardown()
     }
 
     if failed > 0 {
