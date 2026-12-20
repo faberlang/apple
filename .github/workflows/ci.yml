@@ -9,32 +9,200 @@ on:
 jobs:
   swift-apple:
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show Xcode and Swift versions
+      - name: Prepare CI diagnostics directory
         run: |
+          CI_ARTIFACTS_DIR="${RUNNER_TEMP}/ci-artifacts"
+          mkdir -p "$CI_ARTIFACTS_DIR"
+          echo "CI_ARTIFACTS_DIR=$CI_ARTIFACTS_DIR" >> "$GITHUB_ENV"
+
+      - name: Select Xcode 26.x if installed
+        run: |
+          set -euo pipefail
+          echo "Installed Xcode bundles:"
+          ls -d /Applications/Xcode*.app
+          SELECTED="$(python3 - <<'PY'
+          import glob, re
+
+          def key(path):
+              return [int(x) for x in re.findall(r"\d+", path)]
+
+          candidates = sorted(glob.glob("/Applications/Xcode_26*.app"), key=key)
+          if candidates:
+              print(candidates[-1])
+          PY
+          )"
+          if [[ -n "$SELECTED" ]]; then
+            echo "Selecting $SELECTED"
+            sudo xcode-select -s "$SELECTED/Contents/Developer"
+          else
+            echo "No Xcode 26.x bundle found; keeping default developer directory"
+          fi
+
+      - name: Show runner, Xcode, Swift, and Simulator runtime versions
+        run: |
+          uname -m
           xcodebuild -version
           swift --version
+          python3 --version
+          xcrun simctl list runtimes available
 
-      - name: Run SwiftPM tests and Swift 6 macOS/iOS SDK checks
-        run: ./scripta/check
-
-      - name: Run unit tests on iOS Simulator
+      - name: Ensure XcodeGen is installed
         run: |
-          SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          data = json.load(sys.stdin)
-          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
-              if "iOS" not in runtime:
-                  continue
-              for d in devices:
-                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
-                      print(d["udid"])
-                      sys.exit(0)
-          sys.exit(1)
-          ')"
-          echo "Testing on iOS Simulator: $SIM_ID"
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache pinned Faber toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            .faber-tools/downloads
+            .faber-tools/install
+          key: ${{ runner.os }}-${{ runner.arch }}-faber-tools-${{ hashFiles('scripta/toolchain.lock.json') }}
+
+      - name: Provision and verify pinned Faber toolchain pair
+        run: |
+          set -euo pipefail
+          ./scripta/bootstrap-toolchain --format json > "$CI_ARTIFACTS_DIR/bootstrap-toolchain.json"
+          cat "$CI_ARTIFACTS_DIR/bootstrap-toolchain.json"
+          SHIM_DIR="$RUNNER_TEMP/faber-shim"
+          mkdir -p "$SHIM_DIR"
+          python3 - "$CI_ARTIFACTS_DIR/bootstrap-toolchain.json" "$SHIM_DIR/faber" <<'PY'
+          import json
+          import os
+          import shlex
+          import sys
+
+          report = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          shim_path = sys.argv[2]
+          iso_home = report["isolatedHome"]
+          iso_bin = report["isolatedBin"]
+          content = (
+              "#!/usr/bin/env bash\n"
+              "set -euo pipefail\n"
+              "exec env \\\n"
+              f"  HOME={shlex.quote(iso_home)} \\\n"
+              f"  XDG_CACHE_HOME={shlex.quote(os.path.join(iso_home, '.cache'))} \\\n"
+              f"  XDG_CONFIG_HOME={shlex.quote(os.path.join(iso_home, '.config'))} \\\n"
+              f"  XDG_DATA_HOME={shlex.quote(os.path.join(iso_home, '.local', 'share'))} \\\n"
+              f"  PATH={shlex.quote(iso_bin)}:\"$PATH\" \\\n"
+              f"  FABER={shlex.quote(os.path.join(iso_bin, 'faber'))} \\\n"
+              f"  FABER_EMIT_SWIFT={shlex.quote(os.path.join(iso_bin, 'faber-emit-swift'))} \\\n"
+              f"  {shlex.quote(os.path.join(iso_bin, 'faber'))} \"$@\"\n"
+          )
+          with open(shim_path, "w", encoding="utf-8") as fh:
+              fh.write(content)
+          os.chmod(shim_path, 0o755)
+          PY
+          echo "FABER=$SHIM_DIR/faber" >> "$GITHUB_ENV"
+          "$SHIM_DIR/faber" --version
+          "$SHIM_DIR/faber" targets
+
+      - name: Run script unit tests
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripta/tests -v 2>&1 | tee "$CI_ARTIFACTS_DIR/scripta-tests.log"
+
+      - name: Run strict checks (SwiftPM, all SDKs, Faber tests, emission, probes)
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          ./scripta/check --strict 2>&1 | tee "$CI_ARTIFACTS_DIR/check-strict.log"
+
+      - name: Select iOS 18+ Simulator UDID
+        id: select-sim
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          if ! ./scripta/select-ios-simulator --format json \
+            > "$CI_ARTIFACTS_DIR/selected-simulator.json" \
+            2> "$CI_ARTIFACTS_DIR/select-simulator.stderr.log"; then
+            cat "$CI_ARTIFACTS_DIR/select-simulator.stderr.log" >&2
+            exit 1
+          fi
+          cat "$CI_ARTIFACTS_DIR/selected-simulator.json"
+          SIM_ID="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["udid"])' "$CI_ARTIFACTS_DIR/selected-simulator.json")"
+          if [[ -z "$SIM_ID" ]]; then
+            echo "ERROR: select-ios-simulator returned an empty UDID" >&2
+            exit 1
+          fi
+          echo "udid=$SIM_ID" >> "$GITHUB_OUTPUT"
+          echo "Selected iOS Simulator UDID: $SIM_ID"
+
+      - name: Run FaberApple-Package tests on iOS Simulator
+        timeout-minutes: 15
+        env:
+          SIM_ID: ${{ steps.select-sim.outputs.udid }}
+        run: |
+          set -euo pipefail
           xcodebuild test \
             -scheme FaberApple-Package \
-            -destination "platform=iOS Simulator,id=$SIM_ID"
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -resultBundlePath "$CI_ARTIFACTS_DIR/FaberApple-Package.xcresult" \
+            2>&1 | tee "$CI_ARTIFACTS_DIR/xcodebuild-package-tests.log"
+
+      - name: Build unsigned generic iPhoneOS hello-ios app
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          ./scripta/build-hello-ios --target device \
+            2>&1 | tee "$CI_ARTIFACTS_DIR/build-hello-ios-device.log"
+
+      - name: Build unsigned hello-ios Simulator smoke app
+        timeout-minutes: 10
+        env:
+          SIM_ID: ${{ steps.select-sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          ./scripta/build-hello-ios \
+            --target simulator \
+            --configuration Debug \
+            --destination "platform=iOS Simulator,id=$SIM_ID" \
+            --bundle-id org.faberlang.hello-ios.smoke \
+            2>&1 | tee "$CI_ARTIFACTS_DIR/build-hello-ios-simulator.log"
+
+      - name: Run hello-ios Simulator smoke round trip
+        timeout-minutes: 15
+        env:
+          SIM_ID: ${{ steps.select-sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          ./scripta/smoke-hello-ios-simulator \
+            --udid "$SIM_ID" \
+            --skip-build \
+            --cmd-timeout 180 \
+            --boot-timeout 240 \
+            --phase-timeout 60 \
+            --tick-timeout 30 \
+            --artifacts-dir "$CI_ARTIFACTS_DIR/hello-ios-smoke" \
+            2>&1 | tee "$CI_ARTIFACTS_DIR/smoke-hello-ios-simulator.log"
+
+      - name: Capture Simulator failure diagnostics
+        if: failure()
+        env:
+          SIM_ID: ${{ steps.select-sim.outputs.udid }}
+        run: |
+          set -u
+          xcrun simctl list runtimes available > "$CI_ARTIFACTS_DIR/simctl-runtimes.txt" 2>&1 || true
+          xcrun simctl list devices available > "$CI_ARTIFACTS_DIR/simctl-devices.txt" 2>&1 || true
+          if [[ -n "${SIM_ID:-}" ]]; then
+            xcrun simctl io "$SIM_ID" screenshot "$CI_ARTIFACTS_DIR/failure-simulator-screenshot.png" 2>&1 || true
+            xcrun simctl spawn "$SIM_ID" log show --last 3m --style compact \
+              --predicate 'process == "HelloIOS" OR subsystem == "org.faberlang.hello-ios"' \
+              > "$CI_ARTIFACTS_DIR/failure-simulator-logs.txt" 2>&1 || true
+          fi
+
+      - name: Upload CI failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apple-ci-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-artifacts
+          retention-days: 5
+          if-no-files-found: ignore
