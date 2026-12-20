@@ -93,3 +93,33 @@ fn probe_notify_get_status(string callback_route) → bool {
 answer 'probe:notify_get_status' (string callback_route) → bool {
     return probe_notify_get_status(callback_route)
 }
+
+@ public
+fn probe_url_open(string url) → bool {
+    return apple.url_open(url)
+}
+
+answer 'probe:url_open' (string url) → bool {
+    return probe_url_open(url)
+}
+
+@ public
+fn probe_url_subscribe_inbound(string name, string callback_route) → bool {
+    return apple.url_subscribe_inbound(name, callback_route)
+}
+
+answer 'probe:url_subscribe_inbound' (list<string> args) → bool {
+    if args.length() ≺ 2 {
+        return false
+    }
+    return probe_url_subscribe_inbound(args[0], args[1])
+}
+
+@ public
+fn probe_url_unsubscribe_inbound(string name) → bool {
+    return apple.url_unsubscribe_inbound(name)
+}
+
+answer 'probe:url_unsubscribe_inbound' (string name) → bool {
+    return probe_url_unsubscribe_inbound(name)
+}

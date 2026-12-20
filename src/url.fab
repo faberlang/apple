@@ -2,11 +2,24 @@
 locale = "en"
 
 +++ faber
-# Apple URL opening route (`apple:url/open`), implemented by `FaberAppleHost`.
+# Apple outbound URL opening and inbound URL / Universal Link routes
+# (`apple:url/*`), implemented by `FaberAppleHost` / `FaberAppleURL`.
 
 answer 'apple:url/open' (string url) external → bool
+answer 'apple:url/subscribe_inbound' (list<string> args) external → bool
+answer 'apple:url/unsubscribe_inbound' (string name) external → bool
 
 @ public
 fn open(string url) → bool {
     return call 'apple:url/open' (url) ⊥ false
+}
+
+@ public
+fn subscribe_inbound(string name, string callback_route) → bool {
+    return call 'apple:url/subscribe_inbound' ([name, callback_route]) ⊥ false
+}
+
+@ public
+fn unsubscribe_inbound(string name) → bool {
+    return call 'apple:url/unsubscribe_inbound' (name) ⊥ false
 }

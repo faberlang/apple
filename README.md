@@ -11,7 +11,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
   - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get_checked`, `exists_checked`, `set`, `delete`; legacy blocking `get`, `exists`)
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
-  - `apple:url/open`: system URL opening (macOS `NSWorkspace` / iOS, tvOS, visionOS `UIApplication`)
+  - `apple:url/*`: outbound system URL opening (`open`) and removable inbound custom URL / Universal Link callback subscriptions (`subscribe_inbound`, `unsubscribe_inbound`)
   - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
   - `apple:http/*`: asynchronous `URLSession` HTTP client with cancellation (`request`, `cancel`)
   - `apple:ws/*`: persistent bidirectional `URLSessionWebSocketTask` client (`connect`, `send`, `ping`, `close`, `state`)
@@ -84,6 +84,70 @@ answer 'app:lifecycle' (string phase) → bool {
 ```
 
 Connections reporting `"open"` or `"connecting"` are left untouched; any connection dropped while suspended (`"closed"` or `"none"`) is reconnected once on resume.
+
+## Inbound Custom URLs and Universal Links (`apple:url/subscribe_inbound`, `apple:url/unsubscribe_inbound`)
+
+Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** via `src/url.fab`, `FaberAppleURL`, `FaberAppleEvents`, and `FaberAppleHost` (both short `apple:url/...` and canonical `@faberlang/apple:url/...` names). Outbound `apple:url/open` is preserved unchanged. URL interpretation and routing decisions stay in the application.
+
+| Route | Opener payload | Return | Faber wrapper (`src/url.fab`) |
+| --- | --- | --- | --- |
+| `apple:url/open` | `url` (`string`) | `bool` | `open(string url) → bool` |
+| `apple:url/subscribe_inbound` | `[name, callback_route]` (`list<string>`) | `bool` | `subscribe_inbound(string name, string callback_route) → bool` |
+| `apple:url/unsubscribe_inbound` | `name` (`string`) | `bool` | `unsubscribe_inbound(string name) → bool` |
+
+- **Callback payload & threading:** Registered `answer` routes receive a deterministic sorted-key JSON string (`FaberAppleInboundURLEvent`, decodable via `FaberAppleURL.decodeInboundEvent(_:)` or `apple:json/*`) delivered serially on `@MainActor` through `FaberAppleEvents.dispatch`:
+  ```json
+  {"cold_start":true,"source":"open_url","url":"faberappleurl://item/a%20b?token=x%3Dy#frag%202"}
+  ```
+  - `url`: raw URL string preserved verbatim (percent-encoding, query string, and fragment are never decoded, stripped, or normalized; slashes are not escaped).
+  - `source`: originating shell hook — `"open_url"`, `"universal_link"`, or `"app_delegate"`.
+  - `cold_start`: `true` if the event was buffered before the first subscription registered, `false` if delivered to an active subscription.
+- **Startup ordering & cold-start buffering:**
+  - Events arriving before any subscription has ever been registered are buffered in arrival order (bounded at 64 entries, dropping oldest if exceeded) with `cold_start: true`.
+  - The first valid subscription drains and clears that buffer **once** in arrival order. Subsequent subscriptions and replacements never replay stale cold-start events.
+  - Once at least one subscription has been registered, events arriving with zero active subscriptions are dropped (returning `false`) rather than buffered into cold-start state.
+  - Call `FaberAppleURL.resetInbound()` on teardown or between tests to clear subscriptions, buffered cold-start events, and deduplication history while suppressing late queued callbacks.
+- **Cross-hook deduplication vs. intentional repeated opens:**
+  - When no `eventID` is supplied, identical URL strings arriving from a *different* `FaberAppleURLSource` within the dedup window (`0.75s`) are suppressed as cross-hook duplicates (for example, the same event firing both `reportUserActivity` and SwiftUI `.onOpenURL`, or AppKit `application(_:open:)` and `.onOpenURL`).
+  - Repeated opens of the same URL from the *same* source (or from any source after the window expires) are delivered as intentional repeated opens.
+  - Callers that know an explicit event identifier may pass `eventID:` to `reportInboundURL(_:source:eventID:)` or `reportUserActivity(_:eventID:)`: matching `eventID`s are suppressed within the window, while distinct non-empty `eventID`s always deliver.
+- **Replacement, removal, & late events:** Re-subscribing with the same trimmed `name` replaces the route and invalidates the previous token so queued late callbacks are dropped on `@MainActor`. Unsubscribing removes the route and returns `true` once (`false` if absent or blank).
+- **Validation & failure behavior:**
+  - Wrong opener types throw `FaberSermoFault(kind: "wrong_type")`; lists with fewer than two elements throw `FaberSermoFault(kind: "invalid_argument")`; blank/whitespace `name` or `callback_route` returns `false` without mutating existing subscriptions.
+  - Malformed inbound URLs (empty, leading/trailing whitespace, ASCII control characters, missing scheme, or invalid `URL(string:)`) return `false` without buffering or dispatching.
+  - `reportUserActivity(_:)` accepts only `NSUserActivityTypeBrowsingWeb` with a valid `http`/`https` `webpageURL` containing a non-empty host; all other activities return `false`.
+  - With no host installed, direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")` and `src/url.fab` wrappers fall back to `false`.
+- **Log hygiene:** `FaberAppleURL` and `FaberAppleInboundURLRegistry` never log full URLs. Inbound URL callback delivery uses `FaberAppleEvents.dispatch(..., redactErrorDetails: true)` so faults thrown by a callback route omit the error description from OS logs instead of leaking query tokens or fragments. Application handlers must likewise avoid logging full inbound URLs.
+
+### Shell Forwarding Hooks
+
+- **SwiftUI (iOS, macOS, tvOS, watchOS, visionOS):**
+  ```swift
+  .onOpenURL { url in
+      FaberAppleURL.reportInboundURL(url, source: .openURL)
+  }
+  .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
+      FaberAppleURL.reportUserActivity(activity)
+  }
+  ```
+- **macOS AppKit (`FaberAppleApp.run`):** `FaberAppleAppDelegate` automatically forwards `application(_:open:)` with `source: .appDelegate` and `application(_:continue:restorationHandler:)` through `FaberAppleURL.reportUserActivity(_:)`.
+
+### Custom URL Scheme Fixture (`simctl openurl`)
+
+Register custom schemes under `CFBundleURLTypes` in `Info.plist` (or `info.properties.CFBundleURLTypes` in XcodeGen). Run the included unsigned Simulator fixture to verify cold-start delivery, running-app delivery, intentional repeats, percent-encoding/query/fragment fidelity, and log hygiene:
+
+```bash
+./scripta/bootstrap-toolchain --exec -- ./scripta/verify-url-scheme-simulator --udid "$SIM_ID"
+```
+
+### Universal Links: Associated-Domain Setup & Signed Verification
+
+Automated tests and Simulator runs exercise `FaberAppleURL.reportUserActivity(_:)` with synthetic `NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)` objects. **Synthetic browsing activities do not prove Apple Associated Domains CDN fetching or OS link claiming.** Complete signed verification separately:
+
+1. Host an `apple-app-site-association` (AASA) JSON file at `https://<domain>/.well-known/apple-app-site-association` over HTTPS with `Content-Type: application/json`, no redirects, and your `<TEAM_ID>.<BUNDLE_ID>` app ID and allowed paths.
+2. Add the **Associated Domains** capability (`com.apple.developer.associated-domains` entitlement) containing `applinks:<domain>` to your signed app target and regenerate provisioning profiles.
+3. Build and install the signed app on a physical device (or a Simulator configured with a live AASA server and `applinks:<domain>?mode=developer` during development).
+4. Confirm link association with `swcutil` / `xcrun simctl spawn <udid> swcutil` or on-device Settings diagnostics, then open an `https://<domain>/...` link from Messages/Notes/Safari (both cold start and running app) and verify the app opens and delivers a single `FaberAppleInboundURLEvent` with `source: "universal_link"`, intact percent-encoding/query/fragment, and no sensitive URL contents in logs.
 
 ## Checked File Reads (`apple:fs/read_text_checked`)
 

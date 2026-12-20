@@ -1,0 +1,21 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./apple"
+
+answer 'fixture:record_event' (string payload) external → bool
+
+answer 'fixture:on_url' (string payload) → bool {
+    return call 'fixture:record_event' (payload) ⊥ false
+}
+
+@ public
+fn subscribe_fixture_url(string name, string callback_route) → bool {
+    return apple.url_subscribe_inbound(name, callback_route)
+}
+
+@ public
+fn unsubscribe_fixture_url(string name) → bool {
+    return apple.url_unsubscribe_inbound(name)
+}

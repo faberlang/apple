@@ -73,6 +73,7 @@ final class FaberAppleTests: XCTestCase {
     override func setUp() {
         super.setUp()
         FaberSermo.reset()
+        FaberAppleURL.resetInbound()
         FaberAppleApp.resetLifecycle()
         FaberAppleEvents.removeAllUIInvalidationObservers()
         suiteName = "org.faberlang.apple.tests.\(UUID().uuidString)"

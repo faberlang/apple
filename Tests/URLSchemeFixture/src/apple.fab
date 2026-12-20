@@ -1,0 +1,24 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple URL route contracts exercised by the Simulator custom-scheme fixture.
+
+answer 'apple:url/open' (string url) external → bool
+answer 'apple:url/subscribe_inbound' (list<string> args) external → bool
+answer 'apple:url/unsubscribe_inbound' (string name) external → bool
+
+@ public
+fn url_open(string url) → bool {
+    return call 'apple:url/open' (url) ⊥ false
+}
+
+@ public
+fn url_subscribe_inbound(string name, string callback_route) → bool {
+    return call 'apple:url/subscribe_inbound' ([name, callback_route]) ⊥ false
+}
+
+@ public
+fn url_unsubscribe_inbound(string name) → bool {
+    return call 'apple:url/unsubscribe_inbound' (name) ⊥ false
+}
