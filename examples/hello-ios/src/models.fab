@@ -29,6 +29,21 @@ const string STATUS_ERROR = "error"
 const string STATUS_UNKNOWN = "unknown"
 
 @ public
+const string PHASE_UNSET = "unset"
+
+@ public
+const string PHASE_ACTIVE = "active"
+
+@ public
+const string PHASE_INACTIVE = "inactive"
+
+@ public
+const string PHASE_BACKGROUND = "background"
+
+@ public
+const string PHASE_UNKNOWN = "unknown"
+
+@ public
 class Note {
     let int id
     let string title
@@ -76,6 +91,42 @@ class StoreState {
 }
 
 @ public
+class LifecycleState {
+    let string phase
+    let bool timer_running
+    let int timer_generation
+    let string active_timer_name
+    let int tick_count
+}
+
+@ public
+class LifecycleActions {
+    let bool start_timer
+    let string start_timer_name
+    let bool stop_timer
+    let string stop_timer_name
+    let SaveIntent flush_save
+}
+
+@ public
+class AppState {
+    let StoreState store
+    let LifecycleState lifecycle
+}
+
+@ public
+class PhaseTransition {
+    let AppState state
+    let LifecycleActions actions
+}
+
+@ public
+class TickResult {
+    let AppState state
+    let bool accepted
+}
+
+@ public
 fn parse_read_status(string raw) → string {
     if raw ≡ STATUS_OK {
         return STATUS_OK
@@ -87,6 +138,20 @@ fn parse_read_status(string raw) → string {
         return STATUS_ERROR
     }
     return STATUS_UNKNOWN
+}
+
+@ public
+fn parse_scene_phase(string raw) → string {
+    if raw ≡ PHASE_ACTIVE {
+        return PHASE_ACTIVE
+    }
+    if raw ≡ PHASE_INACTIVE {
+        return PHASE_INACTIVE
+    }
+    if raw ≡ PHASE_BACKGROUND {
+        return PHASE_BACKGROUND
+    }
+    return PHASE_UNKNOWN
 }
 
 @ public
@@ -114,5 +179,19 @@ describe "models" {
         assert models.parse_read_status("OK") ≡ models.STATUS_UNKNOWN
         assert models.parse_read_status("timeout") ≡ models.STATUS_UNKNOWN
         assert models.parse_read_status("ok ") ≡ models.STATUS_UNKNOWN
+    }
+
+    test "parse_scene_phase recognizes exact tokens" {
+        assert models.parse_scene_phase("active") ≡ models.PHASE_ACTIVE
+        assert models.parse_scene_phase("inactive") ≡ models.PHASE_INACTIVE
+        assert models.parse_scene_phase("background") ≡ models.PHASE_BACKGROUND
+    }
+
+    test "parse_scene_phase maps unknown tokens to unknown" {
+        assert models.parse_scene_phase("") ≡ models.PHASE_UNKNOWN
+        assert models.parse_scene_phase("ACTIVE") ≡ models.PHASE_UNKNOWN
+        assert models.parse_scene_phase("unset") ≡ models.PHASE_UNKNOWN
+        assert models.parse_scene_phase("active ") ≡ models.PHASE_UNKNOWN
+        assert models.parse_scene_phase("suspended") ≡ models.PHASE_UNKNOWN
     }
 }
