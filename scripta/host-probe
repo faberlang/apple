@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FIXTURE="$ROOT/Tests/HostProbeFixture"
+FAULT=""
+CASE_NAME=""
+KEEP_TEMP=0
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripta/host-probe [options]
+
+Emit Tests/HostProbeFixture with `faber emit --package -t swift --library`,
+compile it under Swift 6 against the real FaberRuntime and FaberApple SwiftPM
+products, and execute isolated generated-binding and dynamic-dispatch checks.
+
+Options:
+  --case <name>             Run only the named case (e.g. apple:fs/read_text)
+  --fault <absent|misrouted>
+                            Inject a fault into the temporary emitted
+                            GeneratedFaber.swift to verify the probe fails
+                            even when the Faber wrapper has a fallback.
+  --keep-temp               Print and retain the temporary directory for inspection
+  -h, --help                Show this help text
+
+Environment:
+  FABER                     Path to the faber CLI (default: faber from PATH)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --case)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --case requires a value" >&2
+                exit 2
+            fi
+            CASE_NAME="$2"
+            shift 2
+            ;;
+        --fault)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --fault requires absent or misrouted" >&2
+                exit 2
+            fi
+            FAULT="$2"
+            if [[ "$FAULT" != "absent" && "$FAULT" != "misrouted" ]]; then
+                echo "ERROR: unsupported --fault '$FAULT' (expected absent or misrouted)" >&2
+                exit 2
+            fi
+            shift 2
+            ;;
+        --keep-temp)
+            KEEP_TEMP=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown flag '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+FABER_BIN="${FABER:-$(command -v faber || true)}"
+if [[ -z "$FABER_BIN" || ! -x "$FABER_BIN" ]]; then
+    echo "ERROR: faber CLI not found (set FABER or add faber to PATH)" >&2
+    exit 1
+fi
+
+if ! command -v swift >/dev/null 2>&1; then
+    echo "ERROR: swift CLI not found in PATH" >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d)"
+cleanup() {
+    if [[ "$KEEP_TEMP" -eq 1 ]]; then
+        echo "==> Keeping temporary directory: $TMP"
+    else
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP"
+    fi
+}
+trap cleanup EXIT
+
+PKG_DIR="$TMP/HostProbePackage"
+SRC_DIR="$PKG_DIR/Sources/HostProbe"
+SCRATCH_DIR="$TMP/swift-build"
+GENERATED="$SRC_DIR/GeneratedFaber.swift"
+mkdir -p "$SRC_DIR"
+
+echo "==> Checking host probe fixture with $("$FABER_BIN" --version)"
+"$FABER_BIN" check "$FIXTURE/src/main.fab"
+
+echo "==> Emitting Swift 6 library to temporary path"
+"$FABER_BIN" emit --package -t swift --library "$FIXTURE" -o "$GENERATED"
+
+if [[ ! -s "$GENERATED" ]]; then
+    echo "ERROR: emitted Swift file is empty: $GENERATED" >&2
+    exit 1
+fi
+
+if [[ -n "$FAULT" ]]; then
+    TARGET_ROUTE="${CASE_NAME:-apple:fs/read_text}"
+    if [[ "$TARGET_ROUTE" != @* ]]; then
+        CANONICAL_ROUTE="@faberlang/$TARGET_ROUTE"
+    else
+        CANONICAL_ROUTE="$TARGET_ROUTE"
+    fi
+    echo "==> Injecting fault '$FAULT' for route '$CANONICAL_ROUTE' into temporary GeneratedFaber.swift"
+    python3 - "$GENERATED" "$FAULT" "$CANONICAL_ROUTE" <<'PY'
+import re
+import sys
+
+path, fault, route = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path, "r", encoding="utf-8").read()
+
+pattern = re.compile(
+    rf'(^[ \t]*case "{re.escape(route)}":\n(?:[ \t]+.*\n)*?)(?=^[ \t]*(?:case |default:))',
+    re.MULTILINE,
+)
+match = pattern.search(text)
+if not match:
+    sys.stderr.write(f"ERROR: could not find generated switch case for route '{route}'\n")
+    sys.exit(1)
+
+if fault == "absent":
+    updated = text[:match.start()] + text[match.end():]
+elif fault == "misrouted":
+    old_case = f'case "{route}":'
+    new_case = f'case "{route}_misrouted":'
+    block = match.group(1).replace(old_case, new_case, 1)
+    updated = text[:match.start()] + block + text[match.end():]
+else:
+    sys.stderr.write(f"ERROR: unsupported fault '{fault}'\n")
+    sys.exit(1)
+
+open(path, "w", encoding="utf-8").write(updated)
+PY
+fi
+
+cp "$FIXTURE/host/HostProbeMain.swift" "$SRC_DIR/HostProbeMain.swift"
+
+PKG_ID="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')"
+cat > "$PKG_DIR/Package.swift" <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "HostProbeRunner",
+    platforms: [
+        .macOS("15.0"),
+    ],
+    dependencies: [
+        .package(path: "$ROOT"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "HostProbe",
+            dependencies: [
+                .product(name: "FaberRuntime", package: "$PKG_ID"),
+                .product(name: "FaberApple", package: "$PKG_ID"),
+            ],
+            path: "Sources/HostProbe",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+    ]
+)
+EOF
+
+RUN_ARGS=()
+if [[ -n "$CASE_NAME" ]]; then
+    RUN_ARGS+=(--case "$CASE_NAME")
+fi
+
+echo "==> Building and running HostProbe under Swift 6"
+swift run \
+    --package-path "$PKG_DIR" \
+    --scratch-path "$SCRATCH_DIR" \
+    HostProbe "${RUN_ARGS[@]}"

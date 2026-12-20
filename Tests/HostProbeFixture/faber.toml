@@ -1,0 +1,15 @@
+[package]
+name = "apple-host-probe"
+version = "0.1.0"
+edition = "balbus"
+
+[locale]
+locale = "en"
+
+[paths]
+source = "src"
+entry = "main.fab"
+
+[routes]
+apple = "@faberlang/apple"
+probe = "@faberlang/apple-host-probe"
