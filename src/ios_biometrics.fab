@@ -2,17 +2,32 @@
 locale = "en"
 
 +++ faber
-# iOS biometric capability query (`apple:ios/biometrics/*`) backed by
-# LocalAuthentication (`LAContext`), implemented by `FaberAppleHost` / `FaberAppleBiometrics`.
+# iOS biometric capability query and cancellable authentication (`apple:ios/biometrics/*`)
+# backed by LocalAuthentication (`LAContext`), implemented by `FaberAppleHost` / `FaberAppleBiometrics`.
 #
-# iOS-only: returns status "unsupported" on macOS and other non-iOS Apple platforms.
+# iOS-only: capability queries return status "unsupported" and authenticate returns
+# "rejected\nunsupported" on macOS and other non-iOS Apple platforms.
 # Capability queries never evaluate a prompt or grant access ("authenticated": false).
+# Authentication uses `.deviceOwnerAuthenticationWithBiometrics` exclusively and never
+# silently substitutes passcode-only verification.
 # Consuming iOS apps that evaluate Face ID must declare NSFaceIDUsageDescription
 # in Info.plist.
 
 answer 'apple:ios/biometrics/availability' () external → string
+answer 'apple:ios/biometrics/authenticate' (list<string> args) external → string
+answer 'apple:ios/biometrics/cancel' (string id) external → bool
 
 @ public
 fn availability() → string {
     return call 'apple:ios/biometrics/availability' ⊥ «{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}»
+}
+
+@ public
+fn authenticate(string id, string reason, string callback_route) → string {
+    return call 'apple:ios/biometrics/authenticate' ([id, reason, callback_route]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn cancel(string id) → bool {
+    return call 'apple:ios/biometrics/cancel' (id) ⊥ false
 }

@@ -1,0 +1,37 @@
+name: BiometricsFixture
+options:
+  bundleIdPrefix: org.faberlang
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+packages:
+  FaberApple:
+    path: ../../..
+targets:
+  BiometricsFixture:
+    type: application
+    platform: iOS
+    sources:
+      - path: BiometricsFixtureApp.swift
+      - path: GeneratedFaber.swift
+    dependencies:
+      - package: FaberApple
+        product: FaberRuntime
+      - package: FaberApple
+        product: FaberApple
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Biometrics Fixture
+        UILaunchScreen: {}
+        NSFaceIDUsageDescription: "Verify your identity using Face ID in the opt-in biometrics fixture."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.faberlang.biometrics-fixture
+        GENERATE_INFOPLIST_FILE: "NO"

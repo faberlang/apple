@@ -1,0 +1,26 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./apple"
+
+answer 'fixture:record_event' (string payload) external → bool
+
+answer 'fixture:on_biometrics' (string payload) → bool {
+    return call 'fixture:record_event' (payload) ⊥ false
+}
+
+@ public
+fn check_availability() → string {
+    return apple.biometrics_availability()
+}
+
+@ public
+fn request_auth(string id, string reason) → string {
+    return apple.biometrics_authenticate(id, reason, "@faberlang/biometrics-fixture:on_biometrics")
+}
+
+@ public
+fn cancel_auth(string id) → bool {
+    return apple.biometrics_cancel(id)
+}

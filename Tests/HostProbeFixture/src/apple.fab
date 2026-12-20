@@ -22,6 +22,8 @@ answer 'apple:net/subscribe' (list<string> args) external → bool
 answer 'apple:net/unsubscribe' (string name) external → bool
 answer 'apple:net/current' () external → string
 answer 'apple:ios/biometrics/availability' () external → string
+answer 'apple:ios/biometrics/authenticate' (list<string> args) external → string
+answer 'apple:ios/biometrics/cancel' (string id) external → bool
 
 answer 'apple:ios/web_auth/start' (list<string> args) external → string
 answer 'apple:ios/web_auth/cancel' (string id) external → string
@@ -121,6 +123,16 @@ fn net_current() → string {
 @ public
 fn ios_biometrics_availability() → string {
     return call 'apple:ios/biometrics/availability' ⊥ «{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}»
+}
+
+@ public
+fn ios_biometrics_authenticate(string id, string reason, string callback_route) → string {
+    return call 'apple:ios/biometrics/authenticate' ([id, reason, callback_route]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn ios_biometrics_cancel(string id) → bool {
+    return call 'apple:ios/biometrics/cancel' (id) ⊥ false
 }
 
 @ public

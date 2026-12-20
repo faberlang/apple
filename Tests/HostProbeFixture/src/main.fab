@@ -191,6 +191,27 @@ answer 'probe:ios_biometrics_availability' () → string {
 }
 
 @ public
+fn probe_ios_biometrics_authenticate(string id, string reason, string callback_route) → string {
+    return apple.ios_biometrics_authenticate(id, reason, callback_route)
+}
+
+answer 'probe:ios_biometrics_authenticate' (list<string> args) → string {
+    if args.length() ≢ 3 {
+        return "rejected\ninvalid_args"
+    }
+    return probe_ios_biometrics_authenticate(args[0], args[1], args[2])
+}
+
+@ public
+fn probe_ios_biometrics_cancel(string id) → bool {
+    return apple.ios_biometrics_cancel(id)
+}
+
+answer 'probe:ios_biometrics_cancel' (string id) → bool {
+    return probe_ios_biometrics_cancel(id)
+}
+
+@ public
 fn probe_web_auth_start(
     string id,
     string scene_id,

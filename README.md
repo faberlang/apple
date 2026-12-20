@@ -25,7 +25,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
   - `apple:ios/share`: iOS-only `UIActivityViewController` share sheet for text and `http`/`https` URLs, anchored strictly to the originating scene (with valid iPad popover anchor) and returning correlated completion events via `FaberAppleEvents`
   - `apple:ios/haptics/*`: iOS-only UIKit feedback generators (`selection`, `impact`, `notification`) invoked on `@MainActor`, returning explicit acceptance vs invalid/unsupported results without implying perceptible hardware vibration
-  - `apple:ios/biometrics/*`: iOS-only biometric capability query backed by `LocalAuthentication` (`availability`), without prompting or granting access
+  - `apple:ios/biometrics/*`: iOS-only biometric capability query (`availability`) and cancellable biometric authentication (`authenticate`, `cancel`) backed by `LocalAuthentication` (`LAContext`) without silently substituting passcode-only verification
   - `apple:ios/web_auth/*`: iOS-only cancellable `ASWebAuthenticationSession` adapter anchored to the requesting scene with strict callback destination validation, distinct completion/cancellation/unavailable/error events via `FaberAppleEvents`, and sanitized diagnostics (`start`, `cancel`)
 - **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `net.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`, `ios_biometrics.fab`, `web_auth.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
@@ -410,13 +410,19 @@ Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 
   4. Trigger `notification("success")`, `notification("warning")`, and `notification("error")` — confirm the three distinct multi-pulse UIKit patterns.
   5. Repeat with **System Haptics** disabled (or on an iPad without a Taptic Engine) — confirm requests still return `"accepted"` without crashing and document that callers must not treat `"accepted"` as proof of physical vibration.
 
-## iOS Biometric Availability (`apple:ios/biometrics/availability`)
+## iOS Biometrics (`apple:ios/biometrics/*`)
 
-`apple:ios/biometrics/availability` (iOS 18+ only; returns `"unsupported"` on macOS, tvOS, watchOS, and visionOS) checks whether biometric authentication hardware is present, enrolled, and ready to evaluate using `LocalAuthentication` (`LAContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error:)`).
+Available on **iOS 18+** via `src/ios_biometrics.fab`, `FaberAppleBiometrics`, `FaberAppleEvents`, and `FaberAppleHost` (both short `apple:ios/biometrics/...` and canonical `@faberlang/apple:ios/biometrics/...` names). On **macOS**, tvOS, watchOS, and visionOS, `availability` returns status `"unsupported"`, `authenticate` returns `"rejected\nunsupported"` with zero callback, and `cancel` returns `false`.
 
-- **Capability, never authentication:** Capability queries never call `evaluatePolicy`, never show a prompt, and never grant access. The payload always sets `"authenticated": false`. Biometric prompting and cancellation are separate work.
-- **Consuming app requirement (`NSFaceIDUsageDescription`):** Any iOS app that subsequently prompts for Face ID must include `NSFaceIDUsageDescription` in its `Info.plist` explaining why biometric authentication is requested. Without it, Face ID evaluation fails at runtime on iOS.
-- **Canonical JSON payload** (sorted keys, optional `error_code` omitted when `nil`):
+| Route | Opener payload | Return | Faber wrapper (`src/ios_biometrics.fab`) |
+| --- | --- | --- | --- |
+| `apple:ios/biometrics/availability` | none | `string` (JSON) | `availability() → string` |
+| `apple:ios/biometrics/authenticate` | `[id, reason, callback_route]` (`list<string>`) | `string` | `authenticate(string id, string reason, string callback_route) → string` |
+| `apple:ios/biometrics/cancel` | `id` (`string`) | `bool` | `cancel(string id) → bool` |
+
+- **Capability, never authentication (`availability`):** Checks `LAContext.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error:)` without calling `evaluatePolicy`, never shows a prompt, and always sets `"authenticated": false`.
+- **Consuming app requirement (`NSFaceIDUsageDescription`):** Any iOS app that evaluates Face ID must include `NSFaceIDUsageDescription` in its `Info.plist` explaining why biometric authentication is requested. Without it, Face ID evaluation fails at runtime on iOS.
+- **Availability canonical JSON payload** (sorted keys, optional `error_code` omitted when `nil`):
 
 ```json
 {"authenticated":false,"available":true,"biometry_type":"face_id","reason":"","status":"available"}
@@ -431,12 +437,28 @@ Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 
 | `error_code` | `int` (optional) | Platform error code (for example `LAError.Code.rawValue`) when unavailable. |
 | `reason` | `string` | Human-readable detail when unavailable or unsupported; `""` when available. |
 
+- **Cancellable authentication (`authenticate`, `cancel`):**
+  - **Explicit biometric-only policy:** Every accepted request allocates a fresh request-scoped `LAContext` from `biometricsContextFactory`, checks `canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error:)`, and evaluates `.deviceOwnerAuthenticationWithBiometrics` exclusively. Passcode fallback is **never** silently substituted.
+  - **Synchronous return (`FaberAppleBiometricsAuthStartResult`):**
+    - `"accepted"`: Request accepted and tracked under trimmed `id`; guarantees **strictly one** terminal `@MainActor` event dispatched to `callback_route` via `FaberAppleEvents.dispatch(..., redactErrorDetails: true)`.
+    - `"rejected\n<reason>"`: Synchronously rejected with no context retained and no callback emitted. Defined reasons: `invalid_id`, `invalid_reason`, `invalid_callback_route`, `duplicate_request` (while an active request with the same trimmed `id` is in-flight), `unsupported` (non-iOS default host), and `host_unavailable` (`src/ios_biometrics.fab` no-host fallback).
+  - **Terminal callback JSON payload (`FaberAppleBiometricsAuthEvent`, sorted keys, optional `availability_status` and `error_code` omitted when `nil`):**
+    ```json
+    {"authenticated":true,"biometry_type":"face_id","error":"","id":"auth-1","outcome":"authenticated"}
+    ```
+    - `outcome`: `"authenticated"` (`authenticated: true` **only** for this outcome), `"mismatch"` (`LAError.authenticationFailed`), `"lockout"` (`LAError.biometryLockout`), `"unavailable"` (not available, not enrolled, passcode not set, non-interactive, or missing hardware), `"user_cancelled"` (`LAError.userCancel`), `"system_cancelled"` (`LAError.systemCancel`), `"app_cancelled"` (`LAError.appCancel` or `cancel(id)`), `"fallback_requested"` (`LAError.userFallback` — **never** treated as authenticated), or `"error"`.
+    - `availability_status`: populated when preflight or evaluation reports a capability status (`"not_available"`, `"not_enrolled"`, `"passcode_not_set"`, `"lockout"`, `"unavailable"`).
+    - `error`: non-sensitive diagnostic text (`""` when `outcome == "authenticated"`). Callback delivery uses `redactErrorDetails: true`, and no biometric material or prompt reasons are logged.
+  - **Cancellation, invalidation, late replies, & retry:** `cancel(id)` invalidates and releases the active context immediately, removes the active request identity so a fresh retry (even reusing `id`) can start immediately with a new `LAContext`, and emits exactly one `"app_cancelled"` terminal event. Late or duplicate `evaluatePolicy` replies after `invalidate()` or completion are dropped silently. Contexts are also invalidated and released on completion and on teardown (`FaberAppleHost.resetPendingBiometricAuthentications()`, `FaberAppleHost.deinit`, or `FaberAppleBiometrics.resetPendingAuthentications()`), which drops queued and late callbacks.
 - **Failure behavior & validation:**
-  - **No-host fallback:** `availability()` in `src/ios_biometrics.fab` falls back to `{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}` when no host is installed or the route faults.
-  - **Malformed openers:** `FaberAppleHost.dispatch` rejects any non-nil opener on `apple:ios/biometrics/availability` (and `@faberlang/apple:ios/biometrics/availability`) with `FaberSermoFault(kind: "wrong_type")`.
-  - **Swift helpers:** `FaberAppleBiometricsAvailability.parse(_:)` rejects malformed JSON, contradictory `available`/`status` combinations, `available == true` with `biometry_type == "none"`, and any payload with `authenticated == true`. `FaberAppleHost(biometricsContextFactory:)` accepts an injectable `FaberAppleBiometricsContext` factory (reusable for prompt evaluation and deterministic unit tests).
-- **Fresh-context evaluation (enrollment changes):** Every query allocates a fresh `LAContext` from `contextFactory` with no capability caching, so device or Simulator enrollment changes (for example Simulator **Features → Face ID → Enrolled**, since `xcrun simctl` has no enrollment toggle command) are reflected on the next call.
-- **Platform guards:** `LocalAuthentication` is imported only inside `#if os(iOS)`, and `UIKit` is not imported. Non-iOS platforms return status `"unsupported"` cleanly without touching iOS frameworks.
+  - **No-host fallback:** `availability()` falls back to `{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}`, `authenticate()` falls back to `"rejected\nhost_unavailable"`, and `cancel()` falls back to `false` when no host is installed. Direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")`.
+  - **Malformed openers:** `FaberAppleHost.dispatch` rejects any non-nil opener on `availability` with `wrong_type`, non-list or non-3-element openers on `authenticate` with `wrong_type` / `invalid_argument`, and non-string openers on `cancel` with `wrong_type`.
+  - **Swift helpers:** `FaberAppleBiometricsAvailability.parse(_:)`, `FaberAppleBiometricsAuthStartResult.parse(_:)`, and `FaberAppleBiometricsAuthEvent.parse(_:)` reject malformed or contradictory JSON payloads. `FaberAppleHost(biometricsContextFactory:)` accepts an injectable `FaberAppleBiometricsContext` factory for deterministic testing.
+- **Opt-in fixture & verification boundary:**
+  - See [Tests/BiometricsFixture/README.md](Tests/BiometricsFixture/README.md) for the opt-in unsigned iOS Simulator fixture declaring `NSFaceIDUsageDescription`, interactive **Features → Face ID** match/non-match instructions (since `xcrun simctl` has no enrollment or match toggle), and the separate signed physical-device verification procedure.
+  - Automated tests and CI prove the coordinator state machine via deterministic fakes (macOS and iOS Simulator) and live API compilation/guards. Physical **Face ID**, **Touch ID**, and **Optic ID** hardware matching, lockout timing, and cancellation require separate signed-device runs and are documented as unverified until run on hardware.
+- **Fresh-context evaluation (enrollment changes):** Every query and authentication request allocates a fresh `LAContext` from `contextFactory` with no capability caching, so enrollment changes are reflected on the next call.
+- **Platform guards:** `LocalAuthentication` is imported only inside `#if os(iOS)`, and `UIKit` is not imported. Non-iOS platforms return `"unsupported"` / `"rejected\nunsupported"` cleanly without touching iOS frameworks.
 
 ## iOS Web Authentication (`apple:ios/web_auth/start`, `apple:ios/web_auth/cancel`)
 
