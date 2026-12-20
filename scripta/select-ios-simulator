@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""Select an eligible iOS Simulator device deterministically by UDID.
+
+Consumes `xcrun simctl list devices available -j` (or a JSON fixture via
+`--input`), parses CoreSimulator iOS runtime versions numerically, rejects
+non-iOS and unavailable devices, supports a validated explicit `--udid`
+override, and never selects by ambiguous device name.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+IOS_RUNTIME_RE = re.compile(
+    r"^com\.apple\.CoreSimulator\.SimRuntime\.iOS-(\d+)(?:-(\d+))?(?:-(\d+))?$"
+)
+VERSION_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
+UUID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+)
+
+
+class SelectorError(RuntimeError):
+    """Expected simulator selection or validation failure."""
+
+
+@dataclass(frozen=True)
+class SimulatorRecord:
+    udid: str
+    name: str
+    runtime: str
+    ios_version: Optional[Tuple[int, int, int]]
+    state: str
+    device_type: str
+    is_available: bool
+    availability_error: str
+
+    @property
+    def ios_version_str(self) -> Optional[str]:
+        if self.ios_version is None:
+            return None
+        major, minor, patch = self.ios_version
+        if patch:
+            return f"{major}.{minor}.{patch}"
+        return f"{major}.{minor}"
+
+    @property
+    def matches_iphone(self) -> bool:
+        if self.device_type:
+            short = self.device_type.rsplit(".", 1)[-1]
+            return short.startswith("iPhone")
+        return "iphone" in self.name.lower()
+
+    @property
+    def matches_ipad(self) -> bool:
+        if self.device_type:
+            short = self.device_type.rsplit(".", 1)[-1]
+            return short.startswith("iPad")
+        return "ipad" in self.name.lower()
+
+    def matches_family(self, family: str) -> bool:
+        if family == "any":
+            return True
+        if family == "iphone":
+            return self.matches_iphone
+        if family == "ipad":
+            return self.matches_ipad
+        raise SelectorError(f"unsupported device family: {family!r}")
+
+    def unavailable_reason(self) -> str:
+        if self.availability_error:
+            return self.availability_error
+        return "isAvailable is not true"
+
+    def to_dict(self, selection_reason: str) -> Dict[str, Any]:
+        return {
+            "udid": self.udid,
+            "name": self.name,
+            "runtime": self.runtime,
+            "ios_version": self.ios_version_str,
+            "state": self.state,
+            "device_type": self.device_type,
+            "selection_reason": selection_reason,
+        }
+
+
+def parse_ios_runtime_version(runtime: str) -> Optional[Tuple[int, int, int]]:
+    match = IOS_RUNTIME_RE.match(runtime)
+    if not match:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def parse_min_ios_version(raw: str) -> Tuple[int, int, int]:
+    match = VERSION_RE.match(raw.strip())
+    if not match:
+        raise ValueError(f"invalid --min-ios version {raw!r} (expected e.g. 18.0 or 18.2.1)")
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    patch = int(match.group(3)) if match.group(3) is not None else 0
+    return (major, minor, patch)
+
+
+def format_version(version: Tuple[int, int, int]) -> str:
+    major, minor, patch = version
+    if patch:
+        return f"{major}.{minor}.{patch}"
+    return f"{major}.{minor}"
+
+
+def parse_positive_timeout(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid timeout {raw!r}: expected positive number of seconds") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"invalid timeout {raw!r}: expected positive finite number of seconds")
+    return value
+
+
+def load_simctl_json(input_path: Optional[str], simctl_timeout: float) -> Dict[str, Any]:
+    if input_path is not None:
+        if input_path == "-":
+            raw = sys.stdin.read()
+            source = "stdin"
+        else:
+            path = Path(input_path)
+            if not path.is_file():
+                raise SelectorError(f"input JSON file not found: {path}")
+            raw = path.read_text(encoding="utf-8")
+            source = str(path)
+    else:
+        cmd = ["xcrun", "simctl", "list", "devices", "available", "-j"]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except FileNotFoundError as exc:
+            raise SelectorError("xcrun command not found in PATH") from exc
+        try:
+            stdout, stderr = proc.communicate(timeout=simctl_timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise SelectorError(
+                f"timed out after {simctl_timeout:g}s waiting for `{' '.join(cmd)}`"
+            ) from exc
+        if proc.returncode != 0:
+            detail = (stderr or stdout).strip()
+            suffix = f": {detail}" if detail else ""
+            raise SelectorError(
+                f"`{' '.join(cmd)}` failed with exit code {proc.returncode}{suffix}"
+            )
+        raw = stdout
+        source = "xcrun simctl list devices available -j"
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SelectorError(f"invalid JSON from {source}: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise SelectorError(f"expected top-level JSON object from {source}")
+    devices = payload.get("devices")
+    if not isinstance(devices, dict):
+        raise SelectorError(f"expected 'devices' JSON object from {source}")
+    return payload
+
+
+def parse_records(payload: Dict[str, Any]) -> List[SimulatorRecord]:
+    devices_map = payload["devices"]
+    records: List[SimulatorRecord] = []
+    seen_udids: Dict[str, str] = {}
+
+    for runtime, device_list in devices_map.items():
+        if not isinstance(runtime, str):
+            raise SelectorError(f"expected string runtime key in 'devices', got {type(runtime).__name__}")
+        if not isinstance(device_list, list):
+            raise SelectorError(f"expected device list for runtime {runtime!r}")
+        ios_version = parse_ios_runtime_version(runtime)
+
+        for idx, entry in enumerate(device_list):
+            if not isinstance(entry, dict):
+                raise SelectorError(f"expected device object at {runtime}[{idx}]")
+            udid = entry.get("udid")
+            if not isinstance(udid, str) or not udid.strip():
+                raise SelectorError(f"device at {runtime}[{idx}] is missing a non-empty string 'udid'")
+            udid = udid.strip()
+            udid_key = udid.upper()
+            if udid_key in seen_udids:
+                raise SelectorError(
+                    f"duplicate simulator UDID {udid!r} found in both {seen_udids[udid_key]!r} and {runtime!r}"
+                )
+            seen_udids[udid_key] = runtime
+
+            name = entry.get("name", "")
+            if not isinstance(name, str):
+                raise SelectorError(f"device {udid!r} has non-string 'name'")
+            state = entry.get("state", "")
+            if not isinstance(state, str):
+                raise SelectorError(f"device {udid!r} has non-string 'state'")
+            device_type = entry.get("deviceTypeIdentifier", "")
+            if not isinstance(device_type, str):
+                raise SelectorError(f"device {udid!r} has non-string 'deviceTypeIdentifier'")
+
+            is_deleted = entry.get("isDeleted") is True
+            raw_avail = entry.get("isAvailable")
+            avail_err_raw = entry.get("availabilityError")
+            avail_err = ""
+            if isinstance(avail_err_raw, str):
+                avail_err = avail_err_raw.strip()
+            elif avail_err_raw is not None:
+                avail_err = str(avail_err_raw).strip()
+
+            is_available = (raw_avail is True) and (not is_deleted) and (not avail_err)
+            if is_deleted and not avail_err:
+                avail_err = "device is marked deleted"
+
+            records.append(
+                SimulatorRecord(
+                    udid=udid,
+                    name=name,
+                    runtime=runtime,
+                    ios_version=ios_version,
+                    state=state,
+                    device_type=device_type,
+                    is_available=is_available,
+                    availability_error=avail_err,
+                )
+            )
+
+    return records
+
+
+def summarize_seen_runtimes(records: List[SimulatorRecord]) -> str:
+    if not records:
+        return "no simulator devices reported"
+    counts: Dict[str, Tuple[int, int]] = {}
+    for rec in records:
+        label = f"iOS {rec.ios_version_str}" if rec.ios_version is not None else rec.runtime
+        total, avail = counts.get(label, (0, 0))
+        counts[label] = (total + 1, avail + (1 if rec.is_available else 0))
+    parts = [
+        f"{label} ({avail}/{total} available)"
+        for label, (total, avail) in sorted(counts.items())
+    ]
+    return "seen runtimes: " + ", ".join(parts)
+
+
+def select_simulator(
+    payload: Dict[str, Any],
+    *,
+    min_ios: Tuple[int, int, int] = (18, 0, 0),
+    udid: Optional[str] = None,
+    device_family: str = "iphone",
+    enforce_family_on_udid: bool = False,
+) -> Tuple[SimulatorRecord, str]:
+    records = parse_records(payload)
+
+    if udid is not None:
+        requested = udid.strip()
+        if not requested or not UUID_RE.match(requested):
+            raise SelectorError(
+                f"invalid explicit simulator UDID {udid!r} (expected UUID format XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX)"
+            )
+        target_key = requested.upper()
+        matched = next((rec for rec in records if rec.udid.upper() == target_key), None)
+        if matched is None:
+            raise SelectorError(
+                f"explicit simulator UDID {requested} was not found in available simctl devices "
+                f"({summarize_seen_runtimes(records)})"
+            )
+        if matched.ios_version is None:
+            raise SelectorError(
+                f"explicit simulator UDID {matched.udid} ({matched.name or 'unnamed'}) uses "
+                f"non-iOS runtime {matched.runtime!r} (requires iOS >= {format_version(min_ios)})"
+            )
+        if matched.ios_version < min_ios:
+            raise SelectorError(
+                f"explicit simulator UDID {matched.udid} ({matched.name or 'unnamed'}) runs "
+                f"iOS {matched.ios_version_str}, below required minimum iOS {format_version(min_ios)}"
+            )
+        if not matched.is_available:
+            raise SelectorError(
+                f"explicit simulator UDID {matched.udid} ({matched.name or 'unnamed'}) is unavailable: "
+                f"{matched.unavailable_reason()}"
+            )
+        if enforce_family_on_udid and not matched.matches_family(device_family):
+            raise SelectorError(
+                f"explicit simulator UDID {matched.udid} ({matched.name or 'unnamed'}) does not match "
+                f"requested device family {device_family!r}"
+            )
+        return matched, "explicit-udid"
+
+    eligible = [
+        rec
+        for rec in records
+        if rec.is_available
+        and rec.ios_version is not None
+        and rec.ios_version >= min_ios
+        and rec.matches_family(device_family)
+    ]
+
+    if not eligible:
+        raise SelectorError(
+            f"no available {device_family} simulator found for iOS >= {format_version(min_ios)} "
+            f"({summarize_seen_runtimes(records)})"
+        )
+
+    eligible.sort(
+        key=lambda rec: (
+            -(rec.ios_version[0] if rec.ios_version else 0),
+            -(rec.ios_version[1] if rec.ios_version else 0),
+            -(rec.ios_version[2] if rec.ios_version else 0),
+            0 if rec.state == "Booted" else 1,
+            rec.name.casefold(),
+            rec.udid.upper(),
+        )
+    )
+    selected = eligible[0]
+    reason = "auto-highest-ios-booted" if selected.state == "Booted" else "auto-highest-ios"
+    return selected, reason
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="select-ios-simulator",
+        description=(
+            "Select an available iOS 18+ simulator deterministically by UDID "
+            "from `xcrun simctl list devices available -j`."
+        ),
+    )
+    parser.add_argument(
+        "--udid",
+        help="Validate and select this explicit simulator UDID (never falls back on error)",
+    )
+    parser.add_argument(
+        "--min-ios",
+        default="18.0",
+        help="Minimum numeric iOS runtime version (default: 18.0)",
+    )
+    parser.add_argument(
+        "--device-family",
+        choices=("iphone", "ipad", "any"),
+        default=None,
+        help="Device family filter for automatic selection (default: iphone)",
+    )
+    parser.add_argument(
+        "--input",
+        dest="input_path",
+        help="Read simctl JSON from a file path or '-' for stdin instead of invoking xcrun",
+    )
+    parser.add_argument(
+        "--simctl-timeout",
+        default="30",
+        help="Timeout in seconds for invoking xcrun simctl (default: 30)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("udid", "json"),
+        default="udid",
+        help="Output format (default: udid)",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        min_ios = parse_min_ios_version(args.min_ios)
+        simctl_timeout = parse_positive_timeout(args.simctl_timeout)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    enforce_family_on_udid = args.device_family is not None
+    device_family = args.device_family or "iphone"
+
+    try:
+        payload = load_simctl_json(args.input_path, simctl_timeout)
+        selected, reason = select_simulator(
+            payload,
+            min_ios=min_ios,
+            udid=args.udid,
+            device_family=device_family,
+            enforce_family_on_udid=enforce_family_on_udid,
+        )
+    except SelectorError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.format == "json":
+        print(json.dumps(selected.to_dict(reason), indent=2))
+    else:
+        print(selected.udid)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

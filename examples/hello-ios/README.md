@@ -67,6 +67,38 @@ FABER=/path/to/faber ./scripta/build-hello-ios
 
 # Optional configuration and DerivedData override
 ./scripta/build-hello-ios --configuration Release --derived-data /tmp/hello-ios-dd
+
+# Optional bundle ID override (isolates app data from org.faberlang.hello-ios)
+./scripta/build-hello-ios --target simulator --bundle-id org.faberlang.hello-ios.verify
+```
+
+## iOS 18+ Simulator Selection & Launch
+
+`./scripta/select-ios-simulator` consumes `xcrun simctl list devices available -j`, parses CoreSimulator iOS runtime versions numerically (e.g. `18.10` > `18.2`), skips non-iOS and unavailable devices, resolves duplicate names deterministically by UDID, and validates explicit `--udid` overrides without falling back to an arbitrary booted device.
+
+`./scripta/run-hello-ios-simulator` uses that single selected UDID for boot readiness (`simctl boot` + bounded `simctl bootstatus -b`), build destination (`platform=iOS Simulator,id=<UDID>`), install, launch, and diagnostics. It never erases devices and propagates build, boot, install, and launch errors with non-zero exit codes.
+
+### One CLI Invocation
+
+```bash
+./scripta/bootstrap-toolchain --exec -- ./scripta/run-hello-ios-simulator --isolated
+```
+
+Common options:
+
+- `--udid <UDID>`: target and validate an explicit available iOS 18+ simulator (fails clearly if missing, unavailable, non-iOS, or below `--min-ios`).
+- `--isolated` / `--bundle-id <id>`: install under `org.faberlang.hello-ios.verify` (or a custom reverse-DNS bundle ID) so test data lives in a separate sandboxed container from any existing `org.faberlang.hello-ios` install.
+- `--relaunch`: skip build and install, terminate if running, relaunch on the same selected simulator UDID, and verify the data container path is retained across launches.
+- `--min-ios <ver>` / `--device-family <iphone|ipad|any>`: override automatic selection constraints (defaults: `18.0`, `iphone`).
+- `--boot-timeout <sec>` / `--cmd-timeout <sec>` / `--build-timeout <sec>` / `--simctl-timeout <sec>`: bound waits (defaults: `120`, `60`, `600`, `30`).
+- `--format <text|json>`: output UDID, device, runtime, bundle ID, app path, data container, container retention (on `--relaunch`), and launched PID.
+
+```bash
+# Relaunch an existing isolated install while verifying container retention
+./scripta/run-hello-ios-simulator --isolated --relaunch
+
+# Fixture tests for the selector and launch orchestration (no simulator required)
+python3 -m unittest discover -s scripta/tests -v
 ```
 
 ### Scheme & Artifact Paths

@@ -30,6 +30,8 @@ Options:
                               Xcode build configuration (default: Debug)
   --destination <dest>        Override xcodebuild -destination (requires
                               --target simulator or --target device)
+  --bundle-id <id>            Override PRODUCT_BUNDLE_IDENTIFIER
+                              (default: org.faberlang.hello-ios)
   --derived-data <path>       DerivedData output path
                               (default: examples/hello-ios/DerivedData)
   -h, --help                  Show this help text
@@ -71,6 +73,14 @@ while [[ $# -gt 0 ]]; do
             CUSTOM_DESTINATION="$2"
             shift 2
             ;;
+        --bundle-id)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --bundle-id requires a value" >&2
+                exit 2
+            fi
+            BUNDLE_ID="$2"
+            shift 2
+            ;;
         --derived-data)
             if [[ $# -lt 2 ]]; then
                 echo "ERROR: --derived-data requires a value" >&2
@@ -109,6 +119,17 @@ esac
 
 if [[ -n "$CUSTOM_DESTINATION" && "$TARGET" == "all" ]]; then
     echo "ERROR: --destination requires --target simulator or --target device" >&2
+    exit 2
+fi
+
+if ! python3 - "$BUNDLE_ID" <<'PY'
+import re, sys
+bundle_id = sys.argv[1]
+if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle_id):
+    sys.stderr.write(f"ERROR: invalid --bundle-id '{bundle_id}' (expected reverse-DNS identifier)\n")
+    sys.exit(2)
+PY
+then
     exit 2
 fi
 
@@ -227,6 +248,7 @@ build_variant() {
         -configuration "$CONFIGURATION" \
         -destination "$destination" \
         -derivedDataPath "$DERIVED_DATA" \
+        "PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID" \
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
