@@ -1,0 +1,41 @@
++++ toml
+locale = "en"
+
++++ faber
+# iOS ASWebAuthenticationSession adapter (`apple:ios/web_auth/*`),
+# implemented by `FaberAppleHost` / `FaberAppleWebAuth`.
+#
+# Start args: `[id, scene_id, url, callback_destination, prefers_ephemeral, callback_route]`
+# Start returns `"accepted"` when started, or `"rejected\n<reason>"` when rejected synchronously.
+# On acceptance, exactly one JSON event is dispatched to `callback_route` on `@MainActor`.
+#
+# Cancel arg: `id`
+# Cancel returns `"cancelled"`, `"not_found"`, `"invalid_id"`, or `"unsupported"`.
+
+answer 'apple:ios/web_auth/start' (list<string> args) external → string
+answer 'apple:ios/web_auth/cancel' (string id) external → string
+
+@ public
+fn start(
+    string id,
+    string scene_id,
+    string url,
+    string callback_destination,
+    bool prefers_ephemeral,
+    string callback_route
+) → string {
+    let string ephemeral ← when prefers_ephemeral then "true" else "false"
+    return call 'apple:ios/web_auth/start' ([
+        id,
+        scene_id,
+        url,
+        callback_destination,
+        ephemeral,
+        callback_route
+    ]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn cancel(string id) → string {
+    return call 'apple:ios/web_auth/cancel' (id) ⊥ "host_unavailable"
+}
