@@ -417,11 +417,24 @@ xcodebuild test \
 ./scripta/bootstrap-toolchain --exec -- ./scripta/smoke-hello-ios-simulator \
   --udid "$SIM_ID" \
   --artifacts-dir /tmp/hello-ios-smoke
+
+# Verify a second generated iOS app completely outside the checkout
+# (isolated candidate snapshot clone of HEAD; tests, emit, XcodeGen, build, launch, Faber-only edit + rerun)
+./scripta/bootstrap-toolchain --exec -- ./scripta/verify-external-ios-app \
+  --udid "$SIM_ID" \
+  --artifacts-dir /tmp/external-ios-app
+
+# Or verify against the public remote SwiftPM dependency (consumer invocation)
+./scripta/bootstrap-toolchain --exec -- ./scripta/verify-external-ios-app \
+  --udid "$SIM_ID" \
+  --apple-url https://github.com/faberlang/apple.git \
+  --apple-branch main \
+  --artifacts-dir /tmp/external-ios-app-remote
 ```
 
 See [examples/hello-ios/README.md](examples/hello-ios/README.md) for details on each smoke phase, negative controls, and artifact paths.
 
-**Apple CI (`.github/workflows/ci.yml`):** On every push and pull request to `main`, the `macos-15` runner provisions the pinned toolchain pair (cached by `scripta/toolchain.lock.json`) and `xcodegen`, prints runner/Xcode/Swift/Python/runtime versions, runs `scripta/tests`, runs `./scripta/check --strict`, selects an iOS 18+ Simulator via `./scripta/select-ios-simulator`, runs `FaberApple-Package` tests with `-resultBundlePath`, builds the unsigned generic iPhoneOS `hello-ios` app, and runs the full `hello-ios` Simulator smoke round trip. On any failure, CI captures diagnostic logs, the `.xcresult` bundle, Simulator runtime/device listings, and screenshots as a workflow artifact (`retention-days: 5`).
+**Apple CI (`.github/workflows/ci.yml`):** On every push and pull request to `main`, the `macos-15` runner provisions the pinned toolchain pair (cached by `scripta/toolchain.lock.json`) and `xcodegen`, prints runner/Xcode/Swift/Python/runtime versions, runs `scripta/tests`, runs `./scripta/check --strict`, selects an iOS 18+ Simulator via `./scripta/select-ios-simulator`, runs `FaberApple-Package` tests with `-resultBundlePath`, builds the unsigned generic iPhoneOS `hello-ios` app, runs the full `hello-ios` Simulator smoke round trip, and runs `./scripta/verify-external-ios-app` against an isolated candidate snapshot clone outside the checkout (including a Faber-only edit and rebuild with zero manual project changes). On any failure, CI captures diagnostic logs, the `.xcresult` bundle, Simulator runtime/device listings, generated specs/reports, and screenshots as a workflow artifact (`retention-days: 5`).
 
 ### Pinned Toolchain Bootstrap
 
