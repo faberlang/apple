@@ -8,6 +8,7 @@ answer 'apple:fs/read_text' (string path) external → string
 answer 'apple:fs/read_text_checked' (string path) external → string
 answer 'apple:app/subscribe_lifecycle' (list<string> args) external → bool
 answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
+answer 'apple:ios/share' (list<string> args) external → string
 
 @ public
 fn read_text(string path) → string {
@@ -27,4 +28,15 @@ fn subscribe_lifecycle(string name, string callback_route) → bool {
 @ public
 fn unsubscribe_lifecycle(string name) → bool {
     return call 'apple:app/unsubscribe_lifecycle' (name) ⊥ false
+}
+
+@ public
+fn share(
+    string id,
+    string scene_id,
+    string text,
+    string url,
+    string callback_route
+) → string {
+    return call 'apple:ios/share' ([id, scene_id, text, url, callback_route]) ⊥ "rejected\nhost_unavailable"
 }

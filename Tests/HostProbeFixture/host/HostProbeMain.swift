@@ -221,6 +221,9 @@ struct HostProbeCLI {
         if selectedCases.contains(where: { $0.name == "apple:fs/read_text_checked" }) {
             verifyReadTextCheckedMatrix(context: context, record: record)
         }
+        if selectedCases.contains(where: { $0.name == "apple:ios/share" }) {
+            verifyIOSShareMatrix(context: context, record: record)
+        }
 
         if selectedCases.contains(where: {
             $0.name == "apple:app/subscribe_lifecycle" || $0.name == "apple:app/unsubscribe_lifecycle"
@@ -372,6 +375,45 @@ struct HostProbeCLI {
                         },
                         readResult: { sermo in
                             String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:ios/share",
+                shortRoute: "apple:ios/share",
+                canonicalRoute: "@faberlang/apple:ios/share",
+                answerRoute: "@faberlang/apple-host-probe:share",
+                wrapperFallback: "rejected\nhost_unavailable",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let args = [
+                        "share-\(UUID().uuidString)",
+                        "scene-main",
+                        "Hello from Faber",
+                        "https://faberlang.org/docs",
+                        "@faberlang/apple-host-probe:share_done",
+                    ]
+                    return RouteProbeExecution(
+                        expected: "rejected\nunsupported",
+                        validOpener: args,
+                        invokeWrapper: {
+                            probe_share(
+                                id: args[0],
+                                scene_id: args[1],
+                                text: args[2],
+                                url: args[3],
+                                callback_route: args[4]
+                            )
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer("@faberlang/apple-host-probe:share", opener: args) as? String else {
+                                throw ProbeError(message: "answer route did not return String")
+                            }
+                            return value
+                        },
+                        readResult: { sermo in
+                            try sermo.readText()
                         }
                     )
                 }
@@ -623,6 +665,106 @@ struct HostProbeCLI {
                 try expect(unsubOK, "\(pair.unsub) must return true")
                 let unsubAgain = try FaberSermo.open(pair.unsub, opener: pair.name).readBool()
                 try expect(!unsubAgain, "\(pair.unsub) repeat must return false")
+            }
+        }
+    }
+
+    private static func verifyIOSShareMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class CallbackCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let callbackRoute = "@faberlang/apple-host-probe:share_callback"
+        let exactCases: [(label: String, args: [String], expected: String)] = [
+            ("empty-id", ["  ", "scene-1", "hi", "", callbackRoute], "rejected\ninvalid_id"),
+            ("empty-scene-id", ["req-1", "   ", "hi", "", callbackRoute], "rejected\ninvalid_scene_id"),
+            ("empty-callback", ["req-2", "scene-1", "hi", "", "  "], "rejected\ninvalid_callback_route"),
+            ("empty-content", ["req-3", "scene-1", "  ", "  ", callbackRoute], "rejected\nempty_content"),
+            ("file-url", ["req-4", "scene-1", "", "file:///etc/passwd", callbackRoute], "rejected\ninvalid_url"),
+            ("bad-url", ["req-5", "scene-1", "hello", "not a url", callbackRoute], "rejected\ninvalid_url"),
+            ("hostless-url", ["req-6", "scene-1", "", "https://", callbackRoute], "rejected\ninvalid_url"),
+            ("unsupported-text", ["req-7", "scene-1", "hello", "", callbackRoute], "rejected\nunsupported"),
+            ("unsupported-url", ["req-8", "scene-1", "", "https://faberlang.org", callbackRoute], "rejected\nunsupported"),
+            ("unsupported-both", ["req-9", "scene-1", "hello", "https://faberlang.org", callbackRoute], "rejected\nunsupported"),
+        ]
+
+        record("apple:ios/share :: matrix-validation-and-unsupported") {
+            let counter = CallbackCounter()
+            for entry in exactCases {
+                FaberSermo.reset()
+                faberInstallRoutes()
+                installFaberHost(context.host)
+                FaberSermo.registerRoute(callbackRoute) { _ in
+                    counter.increment()
+                    return nil
+                }
+                let genVal = probe_share(
+                    id: entry.args[0],
+                    scene_id: entry.args[1],
+                    text: entry.args[2],
+                    url: entry.args[3],
+                    callback_route: entry.args[4]
+                )
+                try expectEqual(genVal, entry.expected)
+                guard let parsed = FaberAppleShareResult.parse(genVal) else {
+                    throw ProbeError(message: "\(entry.label): failed to parse generated result \(String(reflecting: genVal))")
+                }
+                try expectEqual(parsed.wireValue, entry.expected)
+
+                guard let answerVal = try FaberSermo.answer(
+                    "@faberlang/apple-host-probe:share",
+                    opener: entry.args
+                ) as? String else {
+                    throw ProbeError(message: "\(entry.label): answer route did not return String")
+                }
+                try expectEqual(answerVal, entry.expected)
+
+                FaberSermo.reset()
+                context.host.install()
+                FaberSermo.registerRoute(callbackRoute) { _ in
+                    counter.increment()
+                    return nil
+                }
+                for route in ["apple:ios/share", "@faberlang/apple:ios/share"] {
+                    let dynVal = try FaberSermo.open(route, opener: entry.args).readText()
+                    try expectEqual(dynVal, entry.expected)
+                }
+            }
+            try expect(counter.count == 0, "rejected share calls must never invoke callbackRoute (got \(counter.count))")
+        }
+
+        record("apple:ios/share :: matrix-wrong-arg-count") {
+            for badArgs in [
+                ["a", "b", "c", "d"],
+                ["a", "b", "c", "d", "e", "f"],
+            ] {
+                FaberSermo.reset()
+                installFaberHost(context.host)
+                try expectFault(kind: "invalid_argument") {
+                    _ = try FaberSermo.open("@faberlang/apple:ios/share", opener: badArgs).readText()
+                }
+
+                FaberSermo.reset()
+                context.host.install()
+                for route in ["apple:ios/share", "@faberlang/apple:ios/share"] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(route, opener: badArgs).readText()
+                    }
+                }
             }
         }
     }
