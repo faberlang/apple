@@ -61,6 +61,91 @@ FaberAppleApp.run(
 - **Swift helper:** `FaberAppleFSReadResult.parse(_:)` decodes the canonical wire payload and returns `nil` for malformed or ambiguous strings (such as `""`, `"ok"`, `"missing\n"`, or `"error"`).
 - **Legacy compatibility:** `apple:fs/read_text` (returns `""` on failure) and atomic `apple:fs/write_text` are preserved unchanged.
 
+## iOS Scene Presentation Anchors
+
+iOS adapters that present system UI (such as share sheets and web authentication sessions) need the `UIWindow` and presenting `UIViewController` belonging to the **requesting** scene. `FaberApple` exposes a small `@MainActor`, iOS-only registration hook (`FaberApplePresentation`, compiled only under `#if os(iOS)` so macOS and other non-iOS targets remain free of UIKit references) without adding a separate SwiftUI library product:
+
+- **Deterministic scene identity:** Callers pass an explicit, non-empty `sceneID` (for example, `window.windowScene?.session.persistentIdentifier` or an app-owned identifier stored per window scene). Empty or whitespace-only IDs are rejected, and resolution never scans `UIApplication.shared.connectedScenes` to pick an arbitrary window when another scene is active.
+- **Weak ownership & lifecycle safety:** Stored references to the `UIWindow`, `UIWindowScene`, and optional presenting `UIViewController` are always weak. `UIScene.didDisconnectNotification` automatically removes matching entries, and stale deallocated entries are pruned on access.
+- **Token-checked removal:** `register(sceneID:window:presenter:)` returns a `FaberApplePresentationToken?`. Passing that token to `unregister(token:)` ensures late teardown from a replaced view cannot clear a newer anchor registered for the same `sceneID`. Use `unregister(sceneID:)` when explicitly tearing down a scene.
+- **Explicit outcomes:** The internal scene resolver (`FaberApplePresentationRegistry`) reports either a ready `(window, presenter)` anchor on `@MainActor`, `.unavailable(...)` (invalid/missing/stale anchor, disconnected/inactive/background/mismatched scene, hidden window, missing or detached presenter), or `.busy(...)` (existing modal presentation or active transition on the presenter or its parent container) without redirecting to another window or hanging.
+
+Attach a minimal `#if os(iOS)` `UIViewRepresentable` window reader in your SwiftUI app shell (navigation and SwiftUI state remain in your app):
+
+```swift
+#if os(iOS)
+import SwiftUI
+import UIKit
+import FaberApple
+
+struct ScenePresentationAnchorReader: UIViewRepresentable {
+    let sceneID: String
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.isHidden = true
+        view.isUserInteractionEnabled = false
+        view.onWindowChange = { [weak coordinator = context.coordinator] window in
+            coordinator?.update(sceneID: sceneID, window: window)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        uiView.onWindowChange = { [weak coordinator = context.coordinator] window in
+            coordinator?.update(sceneID: sceneID, window: window)
+        }
+        context.coordinator.update(sceneID: sceneID, window: uiView.window)
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        uiView.onWindowChange = nil
+        coordinator.clear()
+    }
+
+    @MainActor
+    final class Coordinator {
+        private var token: FaberApplePresentationToken?
+        private weak var registeredWindow: UIWindow?
+
+        func update(sceneID: String, window: UIWindow?) {
+            guard let window else {
+                clear()
+                return
+            }
+            if token?.sceneID == sceneID, registeredWindow === window {
+                return
+            }
+            clear()
+            token = FaberApplePresentation.register(sceneID: sceneID, window: window)
+            registeredWindow = window
+        }
+
+        func clear() {
+            if let token {
+                FaberApplePresentation.unregister(token: token)
+            }
+            token = nil
+            registeredWindow = nil
+        }
+    }
+
+    final class AnchorView: UIView {
+        var onWindowChange: ((UIWindow?) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+}
+#endif
+```
+
+Place `.background(ScenePresentationAnchorReader(sceneID: sceneID).frame(width: 0, height: 0))` inside each scene's root view.
+
 ## Adding to Xcode or SwiftPM
 
 Add this repository as a Swift Package dependency:
