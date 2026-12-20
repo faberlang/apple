@@ -1,0 +1,15 @@
+[package]
+name = "url-scheme-fixture"
+version = "0.1.0"
+edition = "balbus"
+
+[locale]
+locale = "en"
+
+[paths]
+source = "src"
+entry = "main.fab"
+
+[routes]
+apple = "@faberlang/apple"
+fixture = "@faberlang/url-scheme-fixture"

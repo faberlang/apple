@@ -265,6 +265,20 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleURL.open(url)
     }
 
+    open func apple_url_subscribe_inbound(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:url/subscribe_inbound expects [name, callbackRoute]"
+            )
+        }
+        return FaberAppleURL.subscribeInbound(name: args[0], callbackRoute: args[1])
+    }
+
+    open func apple_url_unsubscribe_inbound(_ name: String) throws -> Bool {
+        FaberAppleURL.unsubscribeInbound(name: name)
+    }
+
     // MARK: - apple:json/*
 
     open func apple_json_has(_ args: [String]) throws -> Bool {
@@ -897,6 +911,12 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:url/open":
             let raw: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_url_open(raw)
+        case "apple:url/subscribe_inbound":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_url_subscribe_inbound(args)
+        case "apple:url/unsubscribe_inbound":
+            let name: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_url_unsubscribe_inbound(name)
         case "apple:json/has":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_json_has(args)

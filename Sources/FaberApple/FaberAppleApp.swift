@@ -124,11 +124,14 @@ public enum FaberAppleEvents {
     /// Invoke a Faber `answer` route serially on `@MainActor` with a string payload, logging any uncaught fault.
     /// When `shouldDeliver` returns `false` on `@MainActor` (for example after subscription replacement,
     /// removal, or a newer lifecycle transition), the late event is dropped without invoking `route`.
+    /// When `redactErrorDetails` is `true`, fault logs omit the thrown error description so sensitive
+    /// payloads (such as full inbound URLs) are never written to logs.
     public static func dispatch(
         route: String,
         payload: String = "",
         logSubsystem: String = "org.faberlang.apple",
         logCategory: String = "events",
+        redactErrorDetails: Bool = false,
         shouldDeliver: @escaping @Sendable () -> Bool = { true }
     ) {
         let trimmed = route.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -138,8 +141,11 @@ public enum FaberAppleEvents {
             do {
                 _ = try FaberSermo.answer(trimmed, opener: payload)
             } catch {
+                let message = redactErrorDetails
+                    ? "callback route '\(trimmed)' failed (error details redacted)"
+                    : "callback route '\(trimmed)' failed: \(error)"
                 FaberAppleOS.log(
-                    "callback route '\(trimmed)' failed: \(error)",
+                    message,
                     subsystem: logSubsystem,
                     category: logCategory
                 )
@@ -375,6 +381,20 @@ final class FaberAppleAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidHide(_ notification: Notification) {
         FaberAppleApp.reportLifecyclePhase(.background)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            FaberAppleURL.reportInboundURL(url, source: .appDelegate)
+        }
+    }
+
+    func application(
+        _ application: NSApplication,
+        continue userActivity: NSUserActivity,
+        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
+    ) -> Bool {
+        FaberAppleURL.reportUserActivity(userActivity)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+FIXTURE="$ROOT/Tests/URLSchemeFixture"
+BUNDLE_ID="org.faberlang.url-scheme-fixture"
+UDID=""
+KEEP_TEMP=0
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripta/verify-url-scheme-simulator [--udid <simulator-udid>] [--keep-temp]
+
+Emit Tests/URLSchemeFixture with `faber emit --package -t swift --library`,
+generate a temporary XcodeGen project registering the `faberappleurl://` custom
+URL scheme, install it on the selected iOS Simulator, and verify:
+  1. Cold-start `xcrun simctl openurl` delivery (`cold_start: true`) with intact
+     percent encoding, query parameters, and fragment.
+  2. Running-app `xcrun simctl openurl` delivery (`cold_start: false`).
+  3. Intentional repeated open of the same URL while running.
+  4. Sensitive URL query values do not appear in unified OS logs.
+
+Note: On newer iOS Simulator runtimes, the first `simctl openurl` for a newly
+installed custom scheme presents SpringBoard's "Open in <App>?" confirmation
+alert. A tiny XCUITest helper taps "Open" if that system prompt appears.
+
+Options:
+  --udid <udid>    Target iOS Simulator UDID (default: ./scripta/select-ios-simulator)
+  --keep-temp      Retain and print the temporary build directory
+  -h, --help       Show this help text
+
+Environment:
+  FABER            Path to the faber CLI (default: faber from PATH)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --udid)
+            UDID="$2"
+            shift 2
+            ;;
+        --keep-temp)
+            KEEP_TEMP=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown flag '$1'" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+FABER_BIN="${FABER:-$(command -v faber || true)}"
+if [[ -z "$FABER_BIN" || ! -x "$FABER_BIN" ]]; then
+    echo "ERROR: faber CLI not found (set FABER or add faber to PATH)" >&2
+    exit 1
+fi
+command -v xcodegen >/dev/null 2>&1 || { echo "ERROR: xcodegen not found in PATH" >&2; exit 1; }
+command -v xcodebuild >/dev/null 2>&1 || { echo "ERROR: xcodebuild not found in PATH" >&2; exit 1; }
+command -v xcrun >/dev/null 2>&1 || { echo "ERROR: xcrun not found in PATH" >&2; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found in PATH" >&2; exit 1; }
+
+if [[ -z "$UDID" ]]; then
+    UDID="$("$ROOT/scripta/select-ios-simulator")"
+fi
+
+TMP="$(mktemp -d)"
+cleanup() {
+    xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    xcrun simctl uninstall "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+    if [[ "$KEEP_TEMP" -eq 1 ]]; then
+        echo "==> Keeping temporary directory: $TMP"
+    else
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP"
+    fi
+}
+trap cleanup EXIT
+
+HOST_DIR="$TMP/host"
+UI_TEST_DIR="$HOST_DIR/UITests"
+DERIVED_DATA="$TMP/DerivedData"
+mkdir -p "$HOST_DIR" "$UI_TEST_DIR"
+
+echo "==> Checking and emitting URLSchemeFixture"
+"$FABER_BIN" check --package "$FIXTURE"
+"$FABER_BIN" emit --package -t swift --library "$FIXTURE" -o "$HOST_DIR/GeneratedFaber.swift"
+cp "$FIXTURE/host/URLSchemeFixtureApp.swift" "$HOST_DIR/URLSchemeFixtureApp.swift"
+
+cat > "$UI_TEST_DIR/URLSchemeApprovalUITests.swift" <<'EOF'
+import XCTest
+
+final class URLSchemeApprovalUITests: XCTestCase {
+    func testApproveOpenPromptIfPresent() {
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let openButton = springboard.alerts.buttons["Open"]
+        if openButton.waitForExistence(timeout: 5.0) {
+            openButton.tap()
+        }
+    }
+}
+EOF
+
+cat > "$HOST_DIR/project.yml" <<EOF
+name: URLSchemeFixture
+options:
+  bundleIdPrefix: org.faberlang
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+packages:
+  FaberApple:
+    path: "$ROOT"
+targets:
+  URLSchemeFixture:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: .
+        excludes:
+          - "project.yml"
+          - "*.xcodeproj"
+          - "*.xcodeproj/**"
+          - "UITests"
+          - "UITests/**"
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: URL Scheme Fixture
+        CFBundleURLTypes:
+          - CFBundleURLName: $BUNDLE_ID
+            CFBundleURLSchemes:
+              - faberappleurl
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+    dependencies:
+      - package: FaberApple
+        product: FaberRuntime
+      - package: FaberApple
+        product: FaberApple
+    settings:
+      base:
+        PRODUCT_NAME: URLSchemeFixture
+        PRODUCT_BUNDLE_IDENTIFIER: $BUNDLE_ID
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGNING_ALLOWED: "NO"
+  URLSchemeFixtureUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: URLSchemeFixture
+    settings:
+      base:
+        PRODUCT_NAME: URLSchemeFixtureUITests
+        PRODUCT_BUNDLE_IDENTIFIER: $BUNDLE_ID.uitests
+        SWIFT_VERSION: "6.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: URLSchemeFixture
+schemes:
+  URLSchemeFixture:
+    build:
+      targets:
+        URLSchemeFixture: all
+        URLSchemeFixtureUITests: [test]
+    test:
+      targets:
+        - URLSchemeFixtureUITests
+EOF
+
+echo "==> Generating Xcode project and building unsigned Simulator app + UI helper"
+xcodegen generate --spec "$HOST_DIR/project.yml" --project "$HOST_DIR"
+BUILD_LOG="$TMP/xcodebuild.log"
+if ! xcodebuild build-for-testing \
+    -project "$HOST_DIR/URLSchemeFixture.xcodeproj" \
+    -scheme URLSchemeFixture \
+    -configuration Debug \
+    -destination "platform=iOS Simulator,id=$UDID" \
+    -derivedDataPath "$DERIVED_DATA" \
+    >"$BUILD_LOG" 2>&1; then
+    tail -n 60 "$BUILD_LOG" >&2
+    exit 1
+fi
+
+APP_PATH="$DERIVED_DATA/Build/Products/Debug-iphonesimulator/URLSchemeFixture.app"
+if [[ ! -d "$APP_PATH" ]]; then
+    echo "ERROR: built app bundle missing: $APP_PATH" >&2
+    exit 1
+fi
+
+echo "==> Booting/installing fixture on Simulator $UDID"
+xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
+xcrun simctl bootstatus "$UDID" -b
+xcrun simctl uninstall "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+xcrun simctl install "$UDID" "$APP_PATH"
+xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+
+# Allow LaunchServices / SpringBoard to finish registering the custom scheme.
+sleep 2
+
+DATA_CONTAINER="$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)"
+EVENTS_FILE="$DATA_CONTAINER/Documents/inbound-events.jsonl"
+
+COLD_URL='faberappleurl://cold/a%20b?token=cold_secret_token_991%3D1&k=2#frag%20one'
+WARM_URL='faberappleurl://warm/c%20d?token=warm_secret_token_992%3D2&k=3#frag%20two'
+
+approve_prompt_if_present() {
+    xcodebuild test-without-building \
+        -project "$HOST_DIR/URLSchemeFixture.xcodeproj" \
+        -scheme URLSchemeFixture \
+        -destination "platform=iOS Simulator,id=$UDID" \
+        -derivedDataPath "$DERIVED_DATA" \
+        -only-testing:URLSchemeFixtureUITests/URLSchemeApprovalUITests/testApproveOpenPromptIfPresent \
+        >/dev/null 2>&1 || true
+}
+
+wait_for_events() {
+    local expected_count="$1"
+    python3 - "$EVENTS_FILE" "$expected_count" <<'PY'
+import pathlib, sys, time
+
+path = pathlib.Path(sys.argv[1])
+target = int(sys.argv[2])
+deadline = time.monotonic() + 20.0
+while time.monotonic() < deadline:
+    if path.is_file():
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if len(lines) >= target:
+            sys.exit(0)
+    time.sleep(0.2)
+sys.stderr.write(f"ERROR: timed out waiting for {target} inbound URL event(s) in {path}\n")
+if path.is_file():
+    sys.stderr.write(f"Current contents:\n{path.read_text(encoding='utf-8')}\n")
+sys.exit(1)
+PY
+}
+
+echo "==> Sending cold-start custom URL via simctl openurl"
+xcrun simctl openurl "$UDID" "$COLD_URL"
+approve_prompt_if_present
+wait_for_events 1
+
+echo "==> Sending running-app custom URL via simctl openurl"
+xcrun simctl openurl "$UDID" "$WARM_URL"
+wait_for_events 2
+
+echo "==> Sending intentional repeated open while running"
+xcrun simctl openurl "$UDID" "$WARM_URL"
+wait_for_events 3
+
+echo "==> Verifying delivered JSONL payloads and log redaction"
+LOG_OUTPUT="$(xcrun simctl spawn "$UDID" log show --last 2m --style compact \
+    --predicate 'subsystem == "org.faberlang.url-scheme-fixture" OR subsystem == "org.faberlang.apple"' 2>/dev/null || true)"
+
+python3 - "$EVENTS_FILE" "$COLD_URL" "$WARM_URL" "$LOG_OUTPUT" <<'PY'
+import json
+import pathlib
+import sys
+
+events_path = pathlib.Path(sys.argv[1])
+cold_url = sys.argv[2]
+warm_url = sys.argv[3]
+log_output = sys.argv[4]
+
+events = [json.loads(ln) for ln in events_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+expected = [
+    {"url": cold_url, "source": "open_url", "cold_start": True},
+    {"url": warm_url, "source": "open_url", "cold_start": False},
+    {"url": warm_url, "source": "open_url", "cold_start": False},
+]
+if events != expected:
+    sys.stderr.write(f"ERROR: inbound event mismatch\nexpected: {expected}\nactual:   {events}\n")
+    sys.exit(1)
+
+for secret in ("cold_secret_token_991", "warm_secret_token_992"):
+    if secret in log_output:
+        sys.stderr.write(f"ERROR: sensitive URL token leaked into OS logs: {secret}\n")
+        sys.exit(1)
+
+print("PASS: custom URL scheme fixture verified (cold-start, running-app, intentional repeat, log hygiene)")
+PY

@@ -99,6 +99,7 @@ struct HostProbeCLI {
 
         func record(_ label: String, _ body: () throws -> Void) {
             FaberSermo.reset()
+            FaberAppleURL.resetInbound()
             FaberAppleApp.resetLifecycle()
             FaberAppleKeychain.resetPendingLookups()
             FaberAppleNotify.resetPendingLookups()
@@ -106,6 +107,7 @@ struct HostProbeCLI {
                 FaberAppleNotify.resetPendingLookups()
                 FaberAppleKeychain.resetPendingLookups()
                 FaberAppleApp.resetLifecycle()
+                FaberAppleURL.resetInbound()
                 FaberSermo.reset()
             }
             do {
@@ -246,6 +248,12 @@ struct HostProbeCLI {
 
         if selectedCases.contains(where: { $0.name == "apple:notify/get_status" }) {
             verifyNotifyGetStatusMatrix(context: context, record: record)
+        }
+
+        if selectedCases.contains(where: {
+            $0.name == "apple:url/subscribe_inbound" || $0.name == "apple:url/unsubscribe_inbound"
+        }) {
+            verifyInboundURLMatrix(context: context, record: record)
         }
 
         if failed > 0 {
@@ -530,6 +538,73 @@ struct HostProbeCLI {
                             guard let value = try FaberSermo.answer(
                                 "@faberlang/apple-host-probe:notify_get_status",
                                 opener: cbRoute
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:url/subscribe_inbound",
+                shortRoute: "apple:url/subscribe_inbound",
+                canonicalRoute: "@faberlang/apple:url/subscribe_inbound",
+                answerRoute: "@faberlang/apple-host-probe:url_subscribe_inbound",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let subName = "probe.url.sub"
+                    let cbRoute = "@faberlang/apple-host-probe:url_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: [subName, cbRoute],
+                        invokeWrapper: {
+                            String(probe_url_subscribe_inbound(name: subName, callback_route: cbRoute))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:url_subscribe_inbound",
+                                opener: [subName, cbRoute]
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:url/unsubscribe_inbound",
+                shortRoute: "apple:url/unsubscribe_inbound",
+                canonicalRoute: "@faberlang/apple:url/unsubscribe_inbound",
+                answerRoute: "@faberlang/apple-host-probe:url_unsubscribe_inbound",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let subName = "probe.url.unsub"
+                    let cbRoute = "@faberlang/apple-host-probe:url_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: subName,
+                        prepareDynamic: {
+                            _ = FaberAppleURL.subscribeInbound(name: subName, callbackRoute: cbRoute)
+                        },
+                        invokeWrapper: {
+                            _ = FaberAppleURL.subscribeInbound(name: subName, callbackRoute: cbRoute)
+                            return String(probe_url_unsubscribe_inbound(name: subName))
+                        },
+                        invokeAnswerRoute: {
+                            _ = FaberAppleURL.subscribeInbound(name: subName, callbackRoute: cbRoute)
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:url_unsubscribe_inbound",
+                                opener: subName
                             ) as? Bool else {
                                 throw ProbeError(message: "answer route did not return Bool")
                             }
@@ -1328,6 +1403,135 @@ struct HostProbeCLI {
                     route.replacingOccurrences(of: "get_status", with: "is_allowed")
                 ).readBool()
                 try expect(!allowed, "is_allowed snapshot must remain false when unavailable")
+            }
+        }
+    }
+
+    private static func verifyInboundURLMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class URLCapture: @unchecked Sendable {
+            var events: [FaberAppleInboundURLEvent] = []
+            var allOnMain = true
+        }
+
+        record("apple:url/inbound :: matrix-generated-callbacks-and-malformed") {
+            let v1 = URLCapture()
+            let v2 = URLCapture()
+
+            faberInstallRoutes()
+            installFaberHost(context.host)
+            FaberSermo.registerRoute("@test/probe:url_v1") { opener in
+                v1.allOnMain = v1.allOnMain && Thread.isMainThread
+                if let raw = opener as? String, let ev = FaberAppleURL.decodeInboundEvent(raw) {
+                    v1.events.append(ev)
+                }
+                return nil
+            }
+            FaberSermo.registerRoute("@test/probe:url_v2") { opener in
+                v2.allOnMain = v2.allOnMain && Thread.isMainThread
+                if let raw = opener as? String, let ev = FaberAppleURL.decodeInboundEvent(raw) {
+                    v2.events.append(ev)
+                }
+                return nil
+            }
+
+            // Cold-start event with percent encoding, query, and fragment buffered before first subscribe.
+            let coldURL = "faberprobe://cold/a%20b?token=x%3Dy#frag%201"
+            try expect(FaberAppleURL.reportInboundURL(coldURL, source: .openURL), "cold-start URL buffered")
+            // Duplicate via different hook suppressed.
+            try expect(!FaberAppleURL.reportInboundURL(coldURL, source: .appDelegate), "cross-hook duplicate suppressed")
+            // Malformed input rejected.
+            try expect(!FaberAppleURL.reportInboundURL("not a url", source: .openURL), "malformed rejected")
+            // Outbound open contract remains available and rejects malformed URL.
+            try expect(!probe_url_open(url: "not a valid url"), "outbound open rejects malformed URL")
+
+            try expect(probe_url_subscribe_inbound(name: "main", callback_route: "@test/probe:url_v1"), "subscribe succeeds")
+            try expect(v1.allOnMain, "callback must run on main thread")
+            try expect(v1.events == [FaberAppleInboundURLEvent(url: coldURL, source: .openURL, coldStart: true)], "cold-start event mismatch")
+
+            // Universal Link via synthetic NSUserActivityTypeBrowsingWeb.
+            let ulURL = "https://example.test/doc/a%20b?k=v%262#sec"
+            let activity = NSUserActivity(activityType: NSUserActivityTypeBrowsingWeb)
+            activity.webpageURL = URL(string: ulURL)
+            try expect(FaberAppleURL.reportUserActivity(activity), "universal link forwarded")
+            try expect(!FaberAppleURL.reportInboundURL(ulURL, source: .openURL), "universal link openURL dup suppressed")
+            try expect(v1.events.count == 2, "expected 2 events on v1")
+            try expect(v1.events[1] == FaberAppleInboundURLEvent(url: ulURL, source: .universalLink, coldStart: false), "universal link mismatch")
+
+            // Replace subscription: no cold-start replay; future events go to v2 only.
+            try expect(probe_url_subscribe_inbound(name: "main", callback_route: "@test/probe:url_v2"), "replace succeeds")
+            try expect(v2.events.isEmpty, "replace must not replay stale cold-start event")
+            let warmURL = "faberprobe://warm/item"
+            try expect(FaberAppleURL.reportInboundURL(warmURL, source: .openURL), "warm event delivered")
+            try expect(v1.events.count == 2, "replaced v1 must stop receiving events")
+            try expect(v2.events == [FaberAppleInboundURLEvent(url: warmURL, source: .openURL, coldStart: false)], "v2 mismatch")
+
+            // Unsubscribe stops delivery and drops events while unsubscribed.
+            try expect(probe_url_unsubscribe_inbound(name: "main"), "unsubscribe succeeds")
+            try expect(!probe_url_unsubscribe_inbound(name: "main"), "second unsubscribe returns false")
+            try expect(!FaberAppleURL.reportInboundURL("faberprobe://after-unsub", source: .openURL), "unsubscribed event dropped")
+            try expect(v2.events.count == 1, "unsubscribed v2 must stop receiving events")
+
+            // Blank/whitespace names and routes return false.
+            try expect(!probe_url_subscribe_inbound(name: "", callback_route: "@test/probe:url_v1"), "blank name rejected")
+            try expect(!probe_url_subscribe_inbound(name: "main", callback_route: "  "), "blank route rejected")
+            try expect(!probe_url_unsubscribe_inbound(name: "  "), "blank unsubscribe rejected")
+
+            // Malformed arity and opener type on generated FaberHost binding.
+            for badArgs in [[], ["only-name"]] {
+                try expectFault(kind: "invalid_argument") {
+                    _ = try FaberSermo.open("@faberlang/apple:url/subscribe_inbound", opener: badArgs).readBool()
+                }
+            }
+            try expectFault(kind: "wrong_type") {
+                _ = try FaberSermo.open("@faberlang/apple:url/subscribe_inbound", opener: nil).readBool()
+            }
+            try expectFault(kind: "wrong_type") {
+                _ = try FaberSermo.open("@faberlang/apple:url/unsubscribe_inbound", opener: nil).readBool()
+            }
+        }
+
+        record("apple:url/inbound :: matrix-dynamic-short-and-canonical") {
+            let cap = URLCapture()
+            context.host.install()
+            FaberSermo.registerRoute("@test/probe:dyn_url") { opener in
+                cap.allOnMain = cap.allOnMain && Thread.isMainThread
+                if let raw = opener as? String, let ev = FaberAppleURL.decodeInboundEvent(raw) {
+                    cap.events.append(ev)
+                }
+                return nil
+            }
+
+            for pair in [
+                (sub: "apple:url/subscribe_inbound", unsub: "apple:url/unsubscribe_inbound", name: "dyn-short", url: "faberprobe://dyn-short?x=1%202#s"),
+                (sub: "@faberlang/apple:url/subscribe_inbound", unsub: "@faberlang/apple:url/unsubscribe_inbound", name: "dyn-canon", url: "faberprobe://dyn-canon?y=3%204#c"),
+            ] {
+                FaberAppleURL.resetInbound()
+                cap.events.removeAll()
+                let subOK = try FaberSermo.open(pair.sub, opener: [pair.name, "@test/probe:dyn_url"]).readBool()
+                try expect(subOK, "\(pair.sub) must return true")
+                try expect(FaberAppleURL.reportInboundURL(pair.url, source: .openURL), "\(pair.sub) event accepted")
+                try expect(cap.events == [FaberAppleInboundURLEvent(url: pair.url, source: .openURL, coldStart: false)], "\(pair.sub) callback mismatch")
+                try expect(cap.allOnMain, "\(pair.sub) callback must run on main thread")
+
+                for badArgs in [[], ["only-name"]] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(pair.sub, opener: badArgs).readBool()
+                    }
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(pair.sub, opener: nil).readBool()
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(pair.unsub, opener: nil).readBool()
+                }
+
+                let unsubOK = try FaberSermo.open(pair.unsub, opener: pair.name).readBool()
+                try expect(unsubOK, "\(pair.unsub) must return true")
+                let unsubAgain = try FaberSermo.open(pair.unsub, opener: pair.name).readBool()
+                try expect(!unsubAgain, "\(pair.unsub) repeat must return false")
             }
         }
     }
