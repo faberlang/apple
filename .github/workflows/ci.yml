@@ -154,6 +154,19 @@ jobs:
           ./scripta/build-hello-ios --target device \
             2>&1 | tee "$CI_ARTIFACTS_DIR/build-hello-ios-device.log"
 
+      - name: Build unsigned hello-ios Simulator smoke app
+        timeout-minutes: 10
+        env:
+          SIM_ID: ${{ steps.select-sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          ./scripta/build-hello-ios \
+            --target simulator \
+            --configuration Debug \
+            --destination "platform=iOS Simulator,id=$SIM_ID" \
+            --bundle-id org.faberlang.hello-ios.smoke \
+            2>&1 | tee "$CI_ARTIFACTS_DIR/build-hello-ios-simulator.log"
+
       - name: Run hello-ios Simulator smoke round trip
         timeout-minutes: 15
         env:
@@ -162,6 +175,11 @@ jobs:
           set -euo pipefail
           ./scripta/smoke-hello-ios-simulator \
             --udid "$SIM_ID" \
+            --skip-build \
+            --cmd-timeout 180 \
+            --boot-timeout 240 \
+            --phase-timeout 60 \
+            --tick-timeout 30 \
             --artifacts-dir "$CI_ARTIFACTS_DIR/hello-ios-smoke" \
             2>&1 | tee "$CI_ARTIFACTS_DIR/smoke-hello-ios-simulator.log"
 
