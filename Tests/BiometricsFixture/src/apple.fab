@@ -1,0 +1,24 @@
++++ toml
+locale = "en"
+
++++ faber
+# Apple biometrics route contracts exercised by the opt-in iOS fixture.
+
+answer 'apple:ios/biometrics/availability' () external → string
+answer 'apple:ios/biometrics/authenticate' (list<string> args) external → string
+answer 'apple:ios/biometrics/cancel' (string id) external → bool
+
+@ public
+fn biometrics_availability() → string {
+    return call 'apple:ios/biometrics/availability' ⊥ «{"authenticated":false,"available":false,"biometry_type":"none","reason":"host unavailable","status":"unavailable"}»
+}
+
+@ public
+fn biometrics_authenticate(string id, string reason, string callback_route) → string {
+    return call 'apple:ios/biometrics/authenticate' ([id, reason, callback_route]) ⊥ "rejected\nhost_unavailable"
+}
+
+@ public
+fn biometrics_cancel(string id) → bool {
+    return call 'apple:ios/biometrics/cancel' (id) ⊥ false
+}

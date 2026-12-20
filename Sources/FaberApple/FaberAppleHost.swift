@@ -23,6 +23,7 @@ open class FaberAppleHost: @unchecked Sendable {
     public let logSubsystem: String
     public let logCategory: String
     public let biometricsContextFactory: FaberAppleBiometricsContextFactory
+    private let biometricsCoordinator: FaberAppleBiometricsCoordinator
 
     public init(
         defaultsSuiteName: String? = nil,
@@ -30,10 +31,16 @@ open class FaberAppleHost: @unchecked Sendable {
         logCategory: String = "faber",
         biometricsContextFactory: FaberAppleBiometricsContextFactory? = nil
     ) {
+        let factory = biometricsContextFactory ?? FaberAppleBiometrics.defaultContextFactory
         self.defaults = FaberAppleDefaults(suiteName: defaultsSuiteName)
         self.logSubsystem = logSubsystem
         self.logCategory = logCategory
-        self.biometricsContextFactory = biometricsContextFactory ?? FaberAppleBiometrics.defaultContextFactory
+        self.biometricsContextFactory = factory
+        self.biometricsCoordinator = FaberAppleBiometricsCoordinator(contextFactory: factory)
+    }
+
+    deinit {
+        biometricsCoordinator.reset()
     }
 
     // MARK: - apple:os/*
@@ -835,6 +842,29 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleBiometrics.availabilityJSON(contextFactory: biometricsContextFactory)
     }
 
+    open func apple_ios_biometrics_authenticate(_ args: [String]) throws -> String {
+        guard args.count == 3 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:ios/biometrics/authenticate expects [id, reason, callbackRoute]"
+            )
+        }
+        return biometricsCoordinator.authenticate(
+            id: args[0],
+            reason: args[1],
+            callbackRoute: args[2]
+        ).wireValue
+    }
+
+    open func apple_ios_biometrics_cancel(_ id: String) throws -> Bool {
+        biometricsCoordinator.cancel(id: id)
+    }
+
+    /// Invalidate and release all active biometric contexts and suppress queued late callbacks for this host.
+    public func resetPendingBiometricAuthentications() {
+        biometricsCoordinator.reset()
+    }
+
     open func apple_ios_web_auth_start(_ args: [String]) throws -> String {
         guard args.count == 6 else {
             throw FaberSermoFault(
@@ -1179,6 +1209,12 @@ open class FaberAppleHost: @unchecked Sendable {
                 route: route
             )
             return try apple_ios_biometrics_availability()
+        case "apple:ios/biometrics/authenticate":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_ios_biometrics_authenticate(args)
+        case "apple:ios/biometrics/cancel":
+            let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_ios_biometrics_cancel(id)
         case "apple:ios/web_auth/start":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_ios_web_auth_start(args)
