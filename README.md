@@ -7,7 +7,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
 - **`FaberRuntime`** (SwiftPM library): The Swift runtime required by Faber-generated Swift code (`FaberSermo`, `FaberRuntimeError`, `FaberConsole`, `FaberClock`, `FaberTensor`, `FaberMatrix`, `FaberRegex`, `Magnus`, `FaberLaneLaunch`).
 - **`FaberApple`** (SwiftPM library): Swift 6 concurrency-safe Apple host helpers and `FaberAppleHost`, implementing standard `@faberlang/apple:*` routes across Apple platforms:
   - `apple:os/*` & `apple:macos/power/*`: `home_dir`, `env`, `now_secs`, `now_ms`, `log`, `platform`, `device_model`, `power/source`
-  - `apple:fs/*`: `read_text`, `write_text`, `exists`, `documents_dir`, `caches_dir`, `app_support_dir`, `list_dir`, `is_dir`, `mkdir_all`, `remove`
+  - `apple:fs/*`: `read_text`, `read_text_checked`, `write_text`, `exists`, `documents_dir`, `caches_dir`, `app_support_dir`, `list_dir`, `is_dir`, `mkdir_all`, `remove`
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
   - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get`, `set`, `delete`, `exists`)
   - `apple:clipboard/*`: `get_text`, `set_text` (macOS `NSPasteboard` / iOS `UIPasteboard`)
@@ -46,6 +46,20 @@ FaberAppleApp.run(
     terminateRoute: "@example/myapp:terminate"
 )
 ```
+
+## Checked File Reads (`apple:fs/read_text_checked`)
+
+`apple:fs/read_text_checked` (available on macOS 15+, iOS 18+, tvOS 18+, watchOS 11+, and visionOS 2+) performs a single file read without an existence preflight, strictly decodes UTF-8 (`String(data:encoding: .utf8)`), and returns an unambiguous string payload:
+
+| Payload | Meaning |
+| --- | --- |
+| `"ok\n" + text` | Readable UTF-8 file. Empty files return `"ok\n"`; line breaks, delimiters, Unicode, and literal strings such as `"missing"` or `"error\n..."` round-trip verbatim after the first 3 bytes. |
+| `"missing"` | Confirmed no-file error only (`ENOENT`, or bare `CocoaError.fileReadNoSuchFile`). |
+| `"error\n" + reason` | Any other failure: invalid path (`""` or NUL byte), invalid UTF-8 bytes, directory (`EISDIR`), non-directory path component (`ENOTDIR`), permission denial (`EACCES` / `fileReadNoPermission`), or any other I/O error. |
+
+- **No-host fallback:** `read_text_checked` in `src/fs.fab` falls back to `"error\nhost unavailable"` when no host is installed or the route faults, so callers never mistake an unavailable host for an empty or missing file.
+- **Swift helper:** `FaberAppleFSReadResult.parse(_:)` decodes the canonical wire payload and returns `nil` for malformed or ambiguous strings (such as `""`, `"ok"`, `"missing\n"`, or `"error"`).
+- **Legacy compatibility:** `apple:fs/read_text` (returns `""` on failure) and atomic `apple:fs/write_text` are preserved unchanged.
 
 ## Adding to Xcode or SwiftPM
 

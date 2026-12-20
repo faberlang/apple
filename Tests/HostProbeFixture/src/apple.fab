@@ -5,8 +5,14 @@ locale = "en"
 # Apple host contracts exercised by the reusable host probe fixture.
 
 answer 'apple:fs/read_text' (string path) external → string
+answer 'apple:fs/read_text_checked' (string path) external → string
 
 @ public
 fn read_text(string path) → string {
     return call 'apple:fs/read_text' (path) ⊥ ""
+}
+
+@ public
+fn read_text_checked(string path) → string {
+    return call 'apple:fs/read_text_checked' (path) ⊥ "error\nhost unavailable"
 }

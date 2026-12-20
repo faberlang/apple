@@ -5,6 +5,7 @@ locale = "en"
 # Apple filesystem routes (`apple:fs/*`), implemented by `FaberAppleHost`.
 
 answer 'apple:fs/read_text' (string path) external → string
+answer 'apple:fs/read_text_checked' (string path) external → string
 answer 'apple:fs/write_text' (list<string> args) external → bool
 answer 'apple:fs/exists' (string path) external → bool
 answer 'apple:fs/documents_dir' () external → string
@@ -18,6 +19,11 @@ answer 'apple:fs/remove' (string path) external → bool
 @ public
 fn read_text(string path) → string {
     return call 'apple:fs/read_text' (path) ⊥ ""
+}
+
+@ public
+fn read_text_checked(string path) → string {
+    return call 'apple:fs/read_text_checked' (path) ⊥ "error\nhost unavailable"
 }
 
 @ public

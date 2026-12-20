@@ -968,4 +968,206 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertFalse(try FaberSermo.open("@faberlang/apple:keychain/exists", opener: [service, account]).readBool())
         XCTAssertEqual(try FaberSermo.open("@faberlang/apple:keychain/get", opener: [service, account]).readText(), "")
     }
+
+    func testReadTextCheckedMatrixAndLegacyBehavior() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("faber-apple-checked-read-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Empty file -> ok\n (bytes preserved).
+        let emptyURL = dir.appendingPathComponent("empty.txt")
+        let emptyBytes = Data()
+        try emptyBytes.write(to: emptyURL)
+        let emptyRaw = FaberAppleFS.readTextChecked(emptyURL.path)
+        XCTAssertEqual(emptyRaw, "ok\n")
+        XCTAssertEqual(FaberAppleFSReadResult.parse(emptyRaw), .ok(""))
+        XCTAssertEqual(try Data(contentsOf: emptyURL), emptyBytes)
+
+        // 2. Nonempty text with line breaks, delimiters, Unicode, and embedded NUL (bytes preserved).
+        let richText = "line 1\nline 2\r\n\ttab\\slash\n«quotes» § Café 日本語 🚀"
+        let richURL = dir.appendingPathComponent("rich.txt")
+        let richBytes = Data(richText.utf8)
+        try richBytes.write(to: richURL)
+        let richRaw = FaberAppleFS.readTextChecked(richURL.path)
+        XCTAssertEqual(richRaw, "ok\n" + richText)
+        XCTAssertEqual(FaberAppleFSReadResult.parse(richRaw), .ok(richText))
+        XCTAssertEqual(try Data(contentsOf: richURL), richBytes)
+        XCTAssertEqual(FaberAppleFS.readText(richURL.path), richText)
+
+        // 3. Literal sentinel contents ("missing", "error\nboom") remain unambiguous ok payloads.
+        for literal in ["missing", "error\nboom", "\n", "ok\n"] {
+            let sentinelURL = dir.appendingPathComponent("sentinel-\(UUID().uuidString).txt")
+            let bytes = Data(literal.utf8)
+            try bytes.write(to: sentinelURL)
+            let raw = FaberAppleFS.readTextChecked(sentinelURL.path)
+            XCTAssertEqual(raw, "ok\n" + literal)
+            XCTAssertEqual(FaberAppleFSReadResult.parse(raw), .ok(literal))
+            XCTAssertEqual(try Data(contentsOf: sentinelURL), bytes)
+        }
+
+        // 4. Confirmed missing file -> missing (legacy readText returns "").
+        let missingURL = dir.appendingPathComponent("does-not-exist.txt")
+        XCTAssertEqual(FaberAppleFS.readTextChecked(missingURL.path), "missing")
+        XCTAssertEqual(FaberAppleFSReadResult.parse("missing"), .missing)
+        XCTAssertEqual(FaberAppleFS.readText(missingURL.path), "")
+
+        // 5. Invalid UTF-8 (0xff 0xfe 0xfd) -> error\ninvalid utf-8, bytes unchanged, legacy returns "".
+        let badUTF8URL = dir.appendingPathComponent("invalid.bin")
+        let badBytes = Data([0xff, 0xfe, 0xfd])
+        try badBytes.write(to: badUTF8URL)
+        let badRaw = FaberAppleFS.readTextChecked(badUTF8URL.path)
+        XCTAssertEqual(badRaw, "error\ninvalid utf-8")
+        XCTAssertEqual(FaberAppleFSReadResult.parse(badRaw), .error("invalid utf-8"))
+        XCTAssertEqual(try Data(contentsOf: badUTF8URL), badBytes)
+        XCTAssertEqual(FaberAppleFS.readText(badUTF8URL.path), "")
+
+        // 6. Directory, ENOTDIR child path, and trailing slash on regular file -> error (never missing).
+        for (label, path) in [
+            ("directory", dir.path),
+            ("directory-slash", dir.path + "/"),
+            ("enotdir-child", richURL.appendingPathComponent("child.txt").path),
+            ("regular-trailing-slash", richURL.path + "/"),
+        ] {
+            let raw = FaberAppleFS.readTextChecked(path)
+            guard case .error(let reason) = FaberAppleFSReadResult.parse(raw) else {
+                XCTFail("\(label): expected .error, got \(String(reflecting: raw))")
+                continue
+            }
+            XCTAssertFalse(reason.isEmpty, "\(label): error reason should be non-empty")
+            if label != "regular-trailing-slash" {
+                XCTAssertEqual(FaberAppleFS.readText(path), "")
+            }
+        }
+
+        // 7. Invalid paths fail closed before calling reader (never missing or ok).
+        for badPath in ["", "/tmp/invalid\0path"] {
+            var calls = 0
+            let raw = FaberAppleFS.readTextChecked(badPath) { _ in
+                calls += 1
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))
+            }
+            XCTAssertEqual(calls, 0)
+            XCTAssertEqual(raw, "error\ninvalid path")
+        }
+
+        // 8. Injected access denial and non-ENOENT underlying errors produce error with single read attempt.
+        let injectedErrors: [(String, Error)] = [
+            ("posix-eacces", NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))),
+            ("cocoa-no-permission", CocoaError(.fileReadNoPermission)),
+            (
+                "cocoa-no-such-wrapping-enotdir",
+                NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: CocoaError.fileReadNoSuchFile.rawValue,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR))]
+                )
+            ),
+        ]
+        for (label, injected) in injectedErrors {
+            var calls = 0
+            let raw = FaberAppleFS.readTextChecked(richURL.path) { _ in
+                calls += 1
+                throw injected
+            }
+            XCTAssertEqual(calls, 1, "\(label): must perform exactly one read attempt")
+            guard case .error(let reason) = FaberAppleFSReadResult.parse(raw) else {
+                XCTFail("\(label): expected .error, got \(String(reflecting: raw))")
+                continue
+            }
+            XCTAssertFalse(reason.isEmpty)
+        }
+
+        // Bare CocoaError.fileReadNoSuchFile still classifies as missing.
+        var missingCalls = 0
+        let missingInjected = FaberAppleFS.readTextChecked(richURL.path) { _ in
+            missingCalls += 1
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        XCTAssertEqual(missingCalls, 1)
+        XCTAssertEqual(missingInjected, "missing")
+
+        // Real permission denial when running as non-root.
+        if geteuid() != 0 {
+            let deniedURL = dir.appendingPathComponent("denied.txt")
+            let deniedBytes = Data("private".utf8)
+            try deniedBytes.write(to: deniedURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: deniedURL.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: deniedURL.path) }
+            let deniedRaw = FaberAppleFS.readTextChecked(deniedURL.path)
+            guard case .error = FaberAppleFSReadResult.parse(deniedRaw) else {
+                return XCTFail("expected .error for chmod 000 file, got \(String(reflecting: deniedRaw))")
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: deniedURL.path)
+            XCTAssertEqual(try Data(contentsOf: deniedURL), deniedBytes)
+        }
+
+        // 9. Malformed wire payloads are rejected by parse(_:).
+        for malformed in ["", "ok", "OK\nhello", "missing\n", "missing ", "error", "unknown\n"] {
+            XCTAssertNil(FaberAppleFSReadResult.parse(malformed), "expected nil for \(String(reflecting: malformed))")
+        }
+
+        // 10. Existing atomic writeText round-trips cleanly.
+        let writeURL = dir.appendingPathComponent("nested/write-check.txt")
+        XCTAssertTrue(FaberAppleFS.writeText(path: writeURL.path, content: richText))
+        XCTAssertEqual(FaberAppleFS.readTextChecked(writeURL.path), "ok\n" + richText)
+        XCTAssertEqual(try Data(contentsOf: writeURL), richBytes)
+    }
+
+    func testReadTextCheckedDynamicDispatchAndAccessDenialHost() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("faber-apple-checked-dispatch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("note.txt")
+        let content = "dispatch\nhello\t§«»"
+        try Data(content.utf8).write(to: fileURL)
+
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+
+        for route in ["apple:fs/read_text_checked", "@faberlang/apple:fs/read_text_checked"] {
+            XCTAssertEqual(
+                try FaberSermo.open(route, opener: fileURL.path).readText(),
+                "ok\n" + content
+            )
+            XCTAssertEqual(
+                try FaberSermo.open(route, opener: dir.appendingPathComponent("absent.txt").path).readText(),
+                "missing"
+            )
+            XCTAssertEqual(
+                try FaberSermo.open(route, opener: "").readText(),
+                "error\ninvalid path"
+            )
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: 42).readText()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "wrong_type")
+            }
+            XCTAssertThrowsError(try FaberSermo.open(route, opener: nil).readText()) { error in
+                XCTAssertEqual((error as? FaberSermoFault)?.kind, "wrong_type")
+            }
+        }
+
+        final class AccessDeniedHost: FaberAppleHost, @unchecked Sendable {
+            override func apple_fs_read_text_checked(_ path: String) throws -> String {
+                FaberAppleFS.readTextChecked(path) { _ in
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+                }
+            }
+        }
+
+        FaberSermo.reset()
+        let deniedHost = AccessDeniedHost(defaultsSuiteName: suiteName)
+        deniedHost.install()
+
+        for route in ["apple:fs/read_text_checked", "@faberlang/apple:fs/read_text_checked"] {
+            let raw = try FaberSermo.open(route, opener: fileURL.path).readText()
+            guard case .error(let reason) = FaberAppleFSReadResult.parse(raw) else {
+                XCTFail("expected .error from AccessDeniedHost on \(route), got \(String(reflecting: raw))")
+                continue
+            }
+            XCTAssertFalse(reason.isEmpty)
+        }
+        XCTAssertEqual(try Data(contentsOf: fileURL), Data(content.utf8))
+    }
 }

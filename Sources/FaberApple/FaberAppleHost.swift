@@ -71,6 +71,10 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleFS.readText(path)
     }
 
+    open func apple_fs_read_text_checked(_ path: String) throws -> String {
+        FaberAppleFS.readTextChecked(path)
+    }
+
     open func apple_fs_write_text(_ args: [String]) throws -> Bool {
         guard args.count >= 2 else {
             throw FaberSermoFault(
@@ -731,6 +735,9 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:fs/read_text":
             let path: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_fs_read_text(path)
+        case "apple:fs/read_text_checked":
+            let path: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_fs_read_text_checked(path)
         case "apple:fs/write_text":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             return try apple_fs_write_text(args)
