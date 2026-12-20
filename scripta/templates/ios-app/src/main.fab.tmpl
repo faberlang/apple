@@ -1,0 +1,158 @@
++++ toml
+locale = "en"
+
++++ faber
+# Minimal English Faber core and shared lifecycle boundary for {{PACKAGE_NAME}}.
+
+import from "./apple"
+
+@ public
+const string APP_BUNDLE_ID = {{BUNDLE_ID_FAB}}
+
+@ public
+const string LIFECYCLE_ROUTE = {{LIFECYCLE_ROUTE_FAB}}
+
+@ public
+const string LIFECYCLE_SUBSCRIPTION_NAME = {{LIFECYCLE_SUBSCRIPTION_FAB}}
+
+@ public
+const string PHASE_UNSET = "unset"
+
+@ public
+const string PHASE_ACTIVE = "active"
+
+@ public
+const string PHASE_INACTIVE = "inactive"
+
+@ public
+const string PHASE_BACKGROUND = "background"
+
+@ public
+const string PHASE_UNKNOWN = "unknown"
+
+@ public
+class AppState {
+    let int count
+    let string phase
+    let string last_error
+}
+
+@ public
+fn initial_state() → AppState {
+    return AppState { count ← 0, phase ← PHASE_UNSET, last_error ← "" }
+}
+
+@ public
+fn normalize_phase(string raw_phase) → string {
+    if raw_phase ≡ PHASE_ACTIVE {
+        return PHASE_ACTIVE
+    }
+    if raw_phase ≡ PHASE_INACTIVE {
+        return PHASE_INACTIVE
+    }
+    if raw_phase ≡ PHASE_BACKGROUND {
+        return PHASE_BACKGROUND
+    }
+    return PHASE_UNKNOWN
+}
+
+@ public
+fn apply_phase(AppState state, string raw_phase) → AppState {
+    let string next_phase ← normalize_phase(raw_phase)
+    if next_phase ≡ PHASE_UNKNOWN {
+        return state
+    }
+    return AppState { count ← state.count, phase ← next_phase, last_error ← state.last_error }
+}
+
+@ public
+fn increment(AppState state) → AppState {
+    return AppState { count ← state.count + 1, phase ← state.phase, last_error ← state.last_error }
+}
+
+@ public
+fn reset_count(AppState state) → AppState {
+    return AppState { count ← 0, phase ← state.phase, last_error ← "" }
+}
+
+@ public
+fn increment_and_notify(AppState state) → AppState {
+    let AppState next ← increment(state)
+    let apple.CallVoid notified ← apple.notify_ui("count")
+    if ¬ notified.ok {
+        return AppState { count ← next.count, phase ← next.phase, last_error ← notified.error_message }
+    }
+    return AppState { count ← next.count, phase ← next.phase, last_error ← "" }
+}
+
+@ public
+fn subscribe_app_lifecycle() → apple.CallBool {
+    return apple.subscribe_lifecycle(LIFECYCLE_SUBSCRIPTION_NAME, LIFECYCLE_ROUTE)
+}
+
+@ public
+fn unsubscribe_app_lifecycle() → apple.CallBool {
+    return apple.unsubscribe_lifecycle(LIFECYCLE_SUBSCRIPTION_NAME)
+}
+
+# --- Registered Host -> Faber lifecycle callback answer ---
+answer 'app:lifecycle' (string phase) → bool {
+    let string normalized ← normalize_phase(phase)
+    if normalized ≡ PHASE_UNKNOWN {
+        return false
+    }
+    let apple.CallVoid ? ← apple.notify_ui("phase")
+    return true
+}
+
++++ faber test
+import from "./apple"
+
+describe "{{PACKAGE_NAME}} state and lifecycle" {
+    test "initial state starts unset at zero" {
+        let AppState state ← initial_state()
+        assert state.count ≡ 0
+        assert state.phase ≡ PHASE_UNSET
+        assert state.last_error ≡ ""
+    }
+
+    test "increment and reset update count without losing phase" {
+        let AppState active ← apply_phase(initial_state(), "active")
+        let AppState once ← increment(active)
+        let AppState twice ← increment(once)
+        assert twice.count ≡ 2
+        assert twice.phase ≡ PHASE_ACTIVE
+
+        let AppState cleared ← reset_count(twice)
+        assert cleared.count ≡ 0
+        assert cleared.phase ≡ PHASE_ACTIVE
+        assert cleared.last_error ≡ ""
+    }
+
+    test "apply_phase accepts known phases and ignores unknown tokens" {
+        let AppState base ← apply_phase(initial_state(), "inactive")
+        assert base.phase ≡ PHASE_INACTIVE
+
+        let AppState ignored ← apply_phase(base, "bogus")
+        assert ignored.phase ≡ PHASE_INACTIVE
+
+        let AppState background ← apply_phase(ignored, "background")
+        assert background.phase ≡ PHASE_BACKGROUND
+    }
+
+    test "host boundary wrappers fail closed without an installed host" {
+        let apple.CallBool sub ← subscribe_app_lifecycle()
+        assert ¬sub.ok
+        assert ¬sub.value
+        assert sub.error_message.length() ≻ 0
+
+        let apple.CallBool unsub ← unsubscribe_app_lifecycle()
+        assert ¬unsub.ok
+        assert ¬unsub.value
+        assert unsub.error_message.length() ≻ 0
+
+        let AppState updated ← increment_and_notify(initial_state())
+        assert updated.count ≡ 1
+        assert updated.last_error.length() ≻ 0
+    }
+}

@@ -1,0 +1,197 @@
+import Foundation
+import Observation
+import FaberApple
+import FaberRuntime
+
+/// Conform `FaberAppleHost` directly to the generated `FaberHost` protocol.
+extension FaberAppleHost: FaberHost {}
+
+/// Installs generated Faber routes and the Apple host dispatch hook strictly once per process.
+@MainActor
+final class {{SWIFT_NAME}}ProcessBootstrap {
+    static let shared = {{SWIFT_NAME}}ProcessBootstrap()
+
+    private(set) var installCount = 0
+    private var installed = false
+    private let installer: () -> Void
+
+    init(
+        installer: @escaping () -> Void = {
+            faberInstallRoutes()
+            installFaberHost(FaberAppleHost(logSubsystem: APP_BUNDLE_ID))
+        }
+    ) {
+        self.installer = installer
+    }
+
+    func installIfNeeded() {
+        guard !installed else { return }
+        installer()
+        installed = true
+        installCount += 1
+    }
+}
+
+/// Thread-safe holder for a single `FaberAppleEvents` UI invalidation token and optional
+/// shared lifecycle subscription name.
+///
+/// Removes only its own token and subscription on explicit `teardown()` or when the store is
+/// released. Safe to access from Swift 6 nonisolated `deinit`.
+private final class ObserverTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var token: UUID?
+    private var lifecycleSubscription: String?
+
+    var current: UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return token
+    }
+
+    var currentLifecycleSubscription: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lifecycleSubscription
+    }
+
+    func store(_ newToken: UUID) -> UUID? {
+        lock.lock()
+        let previous = token
+        token = newToken
+        lock.unlock()
+        return previous
+    }
+
+    func setLifecycleSubscription(_ name: String?) {
+        lock.lock()
+        lifecycleSubscription = name
+        lock.unlock()
+    }
+
+    func take() -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        let existing = token
+        token = nil
+        return existing
+    }
+
+    func takeLifecycleSubscription() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let existing = lifecycleSubscription
+        lifecycleSubscription = nil
+        return existing
+    }
+
+    deinit {
+        if let existing = take() {
+            FaberAppleEvents.removeUIInvalidationObserver(existing)
+        }
+        if let name = takeLifecycleSubscription() {
+            _ = Apple.unsubscribe_lifecycle(name)
+        }
+    }
+}
+
+/// Thin app-owned `@MainActor @Observable` store binding SwiftUI to the generated Faber core.
+@MainActor
+@Observable
+final class {{SWIFT_NAME}}Store {
+    static let shared = {{SWIFT_NAME}}Store()
+
+    private let bootstrap: {{SWIFT_NAME}}ProcessBootstrap
+    private nonisolated let observerToken = ObserverTokenBox()
+    private var state: AppState
+
+    private(set) var invalidationCount = 0
+    private(set) var lastInvalidationTopic = ""
+    private(set) var phaseDeliveryCount = 0
+
+    init(bootstrap: {{SWIFT_NAME}}ProcessBootstrap = .shared) {
+        self.bootstrap = bootstrap
+        self.state = initial_state()
+    }
+
+    // MARK: - Read-only projections from generated Faber state
+
+    var count: Int { state.count }
+    var phase: String { state.phase }
+    var lastError: String { state.last_error }
+    var isObserving: Bool { observerToken.current != nil }
+    var activeObserverToken: UUID? { observerToken.current }
+    var isLifecycleSubscribed: Bool { observerToken.currentLifecycleSubscription != nil }
+
+    var invalidationSummary: String {
+        if lastInvalidationTopic.isEmpty {
+            return "\(invalidationCount)"
+        }
+        return "\(invalidationCount) · \(lastInvalidationTopic)"
+    }
+
+    // MARK: - Lifecycle & observer registration
+
+    /// Idempotently install Faber routes/host once per process and attach observers.
+    func prepare() {
+        bootstrap.installIfNeeded()
+        startObserving()
+    }
+
+    /// Register this store's single token-based UI invalidation observer and lifecycle subscription.
+    func startObserving() {
+        bootstrap.installIfNeeded()
+        if observerToken.current == nil {
+            let token = FaberAppleEvents.addUIInvalidationObserver { [weak self] topic in
+                self?.handleInvalidation(topic: topic)
+            }
+            if let previous = observerToken.store(token) {
+                FaberAppleEvents.removeUIInvalidationObserver(previous)
+            }
+        }
+        ensureLifecycleSubscription()
+    }
+
+    /// Explicitly detach only this store's UI invalidation observer token and lifecycle subscription.
+    func teardown() {
+        if let token = observerToken.take() {
+            FaberAppleEvents.removeUIInvalidationObserver(token)
+        }
+        if observerToken.takeLifecycleSubscription() != nil {
+            _ = unsubscribe_app_lifecycle()
+        }
+    }
+
+    /// Deliver the real initial or updated SwiftUI `scenePhase` token through the shared
+    /// `FaberAppleApp` lifecycle contract to generated Faber.
+    func handleScenePhase(_ rawPhase: String) {
+        prepare()
+        phaseDeliveryCount += 1
+        state = apply_phase(state: state, raw_phase: rawPhase)
+        _ = FaberAppleApp.reportLifecyclePhase(rawPhase)
+    }
+
+    // MARK: - User intents (delegated directly to generated Faber)
+
+    func increment() {
+        prepare()
+        state = increment_and_notify(state: state)
+    }
+
+    func resetCount() {
+        prepare()
+        state = reset_count(state: state)
+    }
+
+    private func ensureLifecycleSubscription() {
+        guard observerToken.currentLifecycleSubscription == nil else { return }
+        let result = subscribe_app_lifecycle()
+        if result.ok && result.value {
+            observerToken.setLifecycleSubscription(LIFECYCLE_SUBSCRIPTION_NAME)
+        }
+    }
+
+    private func handleInvalidation(topic: String) {
+        invalidationCount += 1
+        lastInvalidationTopic = topic
+    }
+}

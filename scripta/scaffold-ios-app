@@ -1,0 +1,543 @@
+#!/usr/bin/env python3
+"""Generate a minimal Swift 6 and XcodeGen iOS 18+ app powered by Faber and faberlang/apple."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+TEMPLATE_DIR = SCRIPT_DIR / "templates" / "ios-app"
+
+BUNDLE_ID_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
+)
+PACKAGE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
+ROUTE_NAMESPACE_RE = re.compile(
+    r"^@[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$"
+)
+GIT_REVISION_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]+)\}\}")
+
+RESERVED_SWIFT_MODULE_NAMES = frozenset(
+    {"Any", "Error", "Protocol", "Self", "String", "Type"}
+)
+
+# Relative template path -> (destination path template, executable)
+TEMPLATE_FILES: List[Tuple[str, str, bool]] = [
+    (".gitignore.tmpl", ".gitignore", False),
+    ("README.md.tmpl", "README.md", False),
+    ("faber.toml.tmpl", "faber.toml", False),
+    ("host/App.swift.tmpl", "host/{swift_name}App.swift", False),
+    ("host/Store.swift.tmpl", "host/{swift_name}Store.swift", False),
+    ("host/project.yml.tmpl", "host/project.yml", False),
+    ("scripta/build.tmpl", "scripta/build", True),
+    ("src/apple.fab.tmpl", "src/apple.fab", False),
+    ("src/main.fab.tmpl", "src/main.fab", False),
+]
+
+
+class ScaffoldError(ValueError):
+    """Raised when scaffold inputs or destination checks fail."""
+
+
+@dataclass(frozen=True)
+class AppleDependency:
+    kind: str  # "url" | "path"
+    value: str
+    ref_kind: str | None = None  # "branch" | "revision" | "from"
+    ref_value: str | None = None
+
+    def to_yaml_block(self) -> str:
+        if self.kind == "path":
+            return f"    path: {yaml_quote(self.value)}"
+        assert self.ref_kind is not None and self.ref_value is not None
+        return (
+            f"    url: {yaml_quote(self.value)}\n"
+            f"    {self.ref_kind}: {yaml_quote(self.ref_value)}"
+        )
+
+    def to_summary(self) -> str:
+        if self.kind == "path":
+            return f"`path: {self.value}` (relative to `host/`)"
+        assert self.ref_kind is not None and self.ref_value is not None
+        return f"`{self.value}` (`{self.ref_kind}: {self.ref_value}`)"
+
+    def to_dict(self) -> Dict[str, str]:
+        if self.kind == "path":
+            return {"kind": "path", "path": self.value}
+        assert self.ref_kind is not None and self.ref_value is not None
+        return {
+            "kind": "url",
+            "url": self.value,
+            self.ref_kind: self.ref_value,
+        }
+
+
+def has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def has_whitespace_or_control(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def yaml_quote(value: str) -> str:
+    """Return a YAML 1.2 double-quoted scalar (safe JSON string subset)."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def toml_quote(value: str) -> str:
+    """Return a TOML basic string."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def swift_quote(value: str) -> str:
+    """Return a Swift double-quoted string literal."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def faber_quote(value: str) -> str:
+    """Return a Faber string literal for validated ASCII identifiers."""
+    if any(ch in value for ch in ('"', "\\", "§", "\n", "\r", "\t")):
+        raise ScaffoldError(f"Value contains unsupported Faber literal character: {value!r}")
+    return f'"{value}"'
+
+
+def derive_swift_name(raw_name: str) -> Tuple[str, str]:
+    """Validate display name and derive a safe PascalCase Swift/Xcode identifier."""
+    if has_control_chars(raw_name):
+        raise ScaffoldError(
+            "Invalid --name: must not contain control characters or newlines."
+        )
+    display_name = raw_name.strip()
+    if not display_name:
+        raise ScaffoldError("Invalid --name: must not be empty or whitespace-only.")
+
+    normalized = (
+        unicodedata.normalize("NFKD", display_name)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    tokens = re.findall(r"[A-Za-z0-9]+", normalized)
+    if not tokens:
+        raise ScaffoldError(
+            f"Invalid --name {raw_name!r}: must contain at least one ASCII letter or digit."
+        )
+
+    parts = [token[0].upper() + token[1:] for token in tokens]
+    swift_name = "".join(parts)
+    if swift_name[0].isdigit():
+        swift_name = f"App{swift_name}"
+    if swift_name in RESERVED_SWIFT_MODULE_NAMES:
+        swift_name = f"{swift_name}App"
+    return display_name, swift_name
+
+
+def validate_bundle_id(bundle_id: str) -> Tuple[str, str]:
+    """Validate reverse-DNS bundle identifier and return (bundle_id, prefix)."""
+    if has_whitespace_or_control(bundle_id) or not BUNDLE_ID_RE.fullmatch(bundle_id):
+        raise ScaffoldError(
+            f"Invalid --bundle-id {bundle_id!r}: expected a reverse-DNS identifier "
+            "(at least two dot-separated alphanumeric/hyphen segments)."
+        )
+    prefix = bundle_id.rsplit(".", 1)[0]
+    return bundle_id, prefix
+
+
+def validate_identity(route_namespace: str, raw_package: str | None) -> Tuple[str, str]:
+    """Validate route namespace and package name."""
+    if has_whitespace_or_control(route_namespace) or not ROUTE_NAMESPACE_RE.fullmatch(
+        route_namespace
+    ):
+        raise ScaffoldError(
+            f"Invalid --route-namespace {route_namespace!r}: expected lowercase "
+            "'@owner/package' format (letters, digits, '.', '_', '-')."
+        )
+    if route_namespace == "@faberlang/apple":
+        raise ScaffoldError(
+            "Invalid --route-namespace '@faberlang/apple': reserved for the Apple dependency."
+        )
+
+    default_pkg = route_namespace.split("/", 1)[1]
+    package_name = default_pkg if raw_package is None else raw_package
+    if has_whitespace_or_control(package_name) or not PACKAGE_NAME_RE.fullmatch(
+        package_name
+    ):
+        raise ScaffoldError(
+            f"Invalid --package {package_name!r}: expected lowercase identifier "
+            "(letters, digits, '.', '_', '-')."
+        )
+    return route_namespace, package_name
+
+
+def validate_apple_url(url: str) -> str:
+    if not url or has_whitespace_or_control(url):
+        raise ScaffoldError(
+            f"Invalid --apple-url {url!r}: must be a non-empty URL without whitespace."
+        )
+    if url.startswith("file://"):
+        raise ScaffoldError(
+            "Invalid --apple-url: file:// URLs are forbidden; use a remote git URL "
+            "or a relative --apple-path."
+        )
+    if url.startswith("https://"):
+        rest = url[len("https://") :]
+        if "/" not in rest or rest.startswith("/"):
+            raise ScaffoldError(f"Invalid --apple-url {url!r}: missing host or repository path.")
+        return url
+    if url.startswith("ssh://"):
+        rest = url[len("ssh://") :]
+        if "/" not in rest or rest.startswith("/"):
+            raise ScaffoldError(f"Invalid --apple-url {url!r}: missing host or repository path.")
+        return url
+    if url.startswith("git@"):
+        rest = url[len("git@") :]
+        if ":" not in rest:
+            raise ScaffoldError(f"Invalid --apple-url {url!r}: expected git@host:owner/repo form.")
+        host, repo = rest.split(":", 1)
+        if not host or not repo:
+            raise ScaffoldError(f"Invalid --apple-url {url!r}: expected git@host:owner/repo form.")
+        return url
+    raise ScaffoldError(
+        f"Invalid --apple-url {url!r}: expected an https://, ssh://, or git@ repository URL."
+    )
+
+
+def validate_apple_path(raw_path: str) -> str:
+    if not raw_path or has_control_chars(raw_path) or not raw_path.strip():
+        raise ScaffoldError(
+            f"Invalid --apple-path {raw_path!r}: must be a non-empty relative path."
+        )
+    if (
+        os.path.isabs(raw_path)
+        or Path(raw_path).is_absolute()
+        or raw_path.startswith(("/", "\\", "~"))
+        or WINDOWS_DRIVE_RE.match(raw_path)
+        or raw_path.startswith("file://")
+    ):
+        raise ScaffoldError(
+            f"Invalid --apple-path {raw_path!r}: must be a relative path "
+            "(resolved relative to host/); absolute checkout paths are forbidden."
+        )
+    return raw_path
+
+
+def validate_apple_dependency(args: argparse.Namespace) -> AppleDependency:
+    url = args.apple_url
+    branch = args.apple_branch
+    revision = args.apple_revision
+    from_ver = args.apple_from
+    rel_path = args.apple_path
+
+    url_refs = [
+        (kind, value)
+        for kind, value in (
+            ("branch", branch),
+            ("revision", revision),
+            ("from", from_ver),
+        )
+        if value is not None
+    ]
+
+    if rel_path is not None:
+        if url is not None or url_refs:
+            raise ScaffoldError(
+                "--apple-path cannot be combined with --apple-url, --apple-branch, "
+                "--apple-revision, or --apple-from."
+            )
+        return AppleDependency(kind="path", value=validate_apple_path(rel_path))
+
+    if url is None:
+        raise ScaffoldError(
+            "An explicit Apple package dependency is required: pass either "
+            "--apple-path <relative-path> or --apple-url <url> with one of "
+            "--apple-branch, --apple-revision, or --apple-from."
+        )
+    validated_url = validate_apple_url(url)
+
+    if len(url_refs) != 1:
+        raise ScaffoldError(
+            "With --apple-url, pass exactly one of --apple-branch, --apple-revision, "
+            "or --apple-from."
+        )
+
+    ref_kind, ref_value = url_refs[0]
+    if ref_kind == "branch":
+        if (
+            not ref_value
+            or has_whitespace_or_control(ref_value)
+            or ref_value.startswith("-")
+        ):
+            raise ScaffoldError(
+                f"Invalid --apple-branch {ref_value!r}: expected a non-empty git branch name."
+            )
+    elif ref_kind == "revision":
+        if not GIT_REVISION_RE.fullmatch(ref_value):
+            raise ScaffoldError(
+                f"Invalid --apple-revision {ref_value!r}: expected a 7-40 character hex git SHA."
+            )
+    elif ref_kind == "from":
+        if not SEMVER_RE.fullmatch(ref_value):
+            raise ScaffoldError(
+                f"Invalid --apple-from {ref_value!r}: expected a semantic version (e.g. 0.1.0)."
+            )
+
+    return AppleDependency(
+        kind="url",
+        value=validated_url,
+        ref_kind=ref_kind,
+        ref_value=ref_value,
+    )
+
+
+def validate_output_dir(raw_out: str) -> Path:
+    if not raw_out or "\x00" in raw_out or not raw_out.strip():
+        raise ScaffoldError("Invalid --out: must be a non-empty directory path.")
+    out_dir = Path(raw_out)
+    if out_dir.is_symlink():
+        raise ScaffoldError(
+            f"Refusing to overwrite existing symlink at output path: {out_dir}"
+        )
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise ScaffoldError(
+                f"Refusing to overwrite existing non-directory at output path: {out_dir}"
+            )
+        if any(out_dir.iterdir()):
+            raise ScaffoldError(
+                f"Refusing to overwrite non-empty output directory: {out_dir}"
+            )
+    return out_dir
+
+
+def render_template(content: str, context: Dict[str, str], source_name: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in context:
+            raise ScaffoldError(
+                f"Internal template error: unknown placeholder '{{{{{key}}}}}' in {source_name}"
+            )
+        return context[key]
+
+    rendered = PLACEHOLDER_RE.sub(replace, content)
+    if "{{" in rendered or "}}" in rendered:
+        raise ScaffoldError(
+            f"Internal template error: unreplaced template braces remain in {source_name}"
+        )
+    return rendered
+
+
+def build_context(
+    display_name: str,
+    swift_name: str,
+    package_name: str,
+    route_namespace: str,
+    bundle_id: str,
+    bundle_id_prefix: str,
+    dependency: AppleDependency,
+) -> Dict[str, str]:
+    lifecycle_route = f"{route_namespace}:lifecycle"
+    lifecycle_subscription = f"{package_name}.lifecycle"
+    return {
+        "DISPLAY_NAME": display_name,
+        "DISPLAY_NAME_YAML": yaml_quote(display_name),
+        "DISPLAY_NAME_SWIFT": swift_quote(display_name),
+        "SWIFT_NAME": swift_name,
+        "SWIFT_NAME_YAML": yaml_quote(swift_name),
+        "SWIFT_NAME_SHELL": shlex.quote(swift_name),
+        "PACKAGE_NAME": package_name,
+        "PACKAGE_NAME_TOML": toml_quote(package_name),
+        "ROUTE_NAMESPACE": route_namespace,
+        "ROUTE_NAMESPACE_TOML": toml_quote(route_namespace),
+        "BUNDLE_ID": bundle_id,
+        "BUNDLE_ID_YAML": yaml_quote(bundle_id),
+        "BUNDLE_ID_SHELL": shlex.quote(bundle_id),
+        "BUNDLE_ID_FAB": faber_quote(bundle_id),
+        "BUNDLE_ID_PREFIX_YAML": yaml_quote(bundle_id_prefix),
+        "LIFECYCLE_ROUTE_FAB": faber_quote(lifecycle_route),
+        "LIFECYCLE_SUBSCRIPTION_FAB": faber_quote(lifecycle_subscription),
+        "APPLE_PACKAGE_YAML": dependency.to_yaml_block(),
+        "APPLE_DEP_SUMMARY": dependency.to_summary(),
+    }
+
+
+def render_project(context: Dict[str, str], swift_name: str) -> List[Tuple[str, str, bool]]:
+    if not TEMPLATE_DIR.is_dir():
+        raise ScaffoldError(f"Template directory not found: {TEMPLATE_DIR}")
+    rendered_files: List[Tuple[str, str, bool]] = []
+    for src_rel, dest_tmpl, executable in TEMPLATE_FILES:
+        src_path = TEMPLATE_DIR / src_rel
+        if not src_path.is_file():
+            raise ScaffoldError(f"Template file not found: {src_path}")
+        raw = src_path.read_text(encoding="utf-8")
+        rendered = render_template(raw, context, src_rel)
+        dest_rel = dest_tmpl.format(swift_name=swift_name)
+        rendered_files.append((dest_rel, rendered, executable))
+    rendered_files.sort(key=lambda item: item[0])
+    return rendered_files
+
+
+def write_project(out_dir: Path, files: List[Tuple[str, str, bool]]) -> List[str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written: List[str] = []
+    for dest_rel, content, executable in files:
+        dest_path = out_dir / dest_rel
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        # Exclusive creation ensures we never overwrite an existing file.
+        with open(dest_path, "x", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        if executable:
+            os.chmod(dest_path, 0o755)
+        written.append(dest_rel)
+    return written
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="scaffold-ios-app",
+        description=(
+            "Generate a minimal Swift 6 / iOS 18+ XcodeGen app powered by Faber and "
+            "faberlang/apple without absolute checkout paths, checked-in generated "
+            "Swift, signing defaults, or Metal toolchain requirements."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  ./scripta/scaffold-ios-app \\\n"
+            "    --out \"/tmp/My App\" \\\n"
+            "    --name \"My App\" \\\n"
+            "    --route-namespace @example/my-app \\\n"
+            "    --bundle-id com.example.my-app \\\n"
+            "    --apple-url https://github.com/faberlang/apple.git \\\n"
+            "    --apple-branch main\n\n"
+            "  ./scripta/scaffold-ios-app \\\n"
+            "    --out ../my-app \\\n"
+            "    --name \"My App\" \\\n"
+            "    --route-namespace @example/my-app \\\n"
+            "    --bundle-id com.example.my-app \\\n"
+            "    --apple-path ../../apple\n\n"
+            "Note: --apple-path is written verbatim into host/project.yml and resolved "
+            "relative to host/."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--out", required=True, help="Destination directory (must not be non-empty)")
+    parser.add_argument("--name", required=True, help="Human-readable app display name")
+    parser.add_argument(
+        "--route-namespace",
+        required=True,
+        help="Faber route namespace in lowercase '@owner/package' format",
+    )
+    parser.add_argument(
+        "--package",
+        default=None,
+        help="Optional Faber package name (defaults to segment after '/' in --route-namespace)",
+    )
+    parser.add_argument(
+        "--bundle-id",
+        required=True,
+        help="Reverse-DNS iOS bundle identifier (e.g. com.example.my-app)",
+    )
+    dep_group = parser.add_argument_group("Apple SwiftPM dependency (required)")
+    dep_group.add_argument(
+        "--apple-url",
+        default=None,
+        help="Remote git URL for faberlang/apple (https://, ssh://, or git@)",
+    )
+    dep_group.add_argument(
+        "--apple-branch",
+        default=None,
+        help="Git branch for --apple-url",
+    )
+    dep_group.add_argument(
+        "--apple-revision",
+        default=None,
+        help="Git commit SHA (7-40 hex chars) for --apple-url",
+    )
+    dep_group.add_argument(
+        "--apple-from",
+        default=None,
+        help="Semantic version minimum ('from:') for --apple-url",
+    )
+    dep_group.add_argument(
+        "--apple-path",
+        default=None,
+        help="Relative path to an apple checkout (resolved relative to host/; absolute paths rejected)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text)",
+    )
+    return parser
+
+
+def main(argv: List[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        out_dir = validate_output_dir(args.out)
+        display_name, swift_name = derive_swift_name(args.name)
+        route_namespace, package_name = validate_identity(
+            args.route_namespace, args.package
+        )
+        bundle_id, bundle_id_prefix = validate_bundle_id(args.bundle_id)
+        dependency = validate_apple_dependency(args)
+
+        context = build_context(
+            display_name=display_name,
+            swift_name=swift_name,
+            package_name=package_name,
+            route_namespace=route_namespace,
+            bundle_id=bundle_id,
+            bundle_id_prefix=bundle_id_prefix,
+            dependency=dependency,
+        )
+        rendered_files = render_project(context, swift_name)
+        written = write_project(out_dir, rendered_files)
+    except ScaffoldError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 2
+    except OSError as exc:
+        sys.stderr.write(f"ERROR: failed to write generated app: {exc}\n")
+        return 1
+
+    report = {
+        "out": str(out_dir),
+        "displayName": display_name,
+        "swiftName": swift_name,
+        "packageName": package_name,
+        "routeNamespace": route_namespace,
+        "bundleId": bundle_id,
+        "bundleIdPrefix": bundle_id_prefix,
+        "appleDependency": dependency.to_dict(),
+        "files": written,
+    }
+
+    if args.format == "json":
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"Generated {display_name} ({swift_name}) in {out_dir}")
+        print(f"  Package:         {package_name}")
+        print(f"  Route namespace: {route_namespace}")
+        print(f"  Bundle ID:       {bundle_id}")
+        print(f"  Apple dep:       {dependency.to_summary()}")
+        print(f"  Files ({len(written)}): " + ", ".join(written))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -288,6 +288,41 @@ In Xcode, add `https://github.com/faberlang/apple.git` via **File → Add Packag
    }
    ```
 
+## Scaffolding a Minimal iOS App
+
+To generate a standalone minimal Swift 6 / iOS 18+ XcodeGen app (carrying forward the one-time process bootstrap, app-local `@MainActor @Observable` store, shared lifecycle callbacks, removable UI invalidation token, co-located Faber tests, and unsigned build loop—without `hello-ios` note-storage or optional capabilities):
+
+```bash
+# Remote SwiftPM dependency (branch, revision, or semver via --apple-from)
+./scripta/scaffold-ios-app \
+  --out "/tmp/My App" \
+  --name "My App" \
+  --route-namespace @example/my-app \
+  --bundle-id com.example.my-app \
+  --apple-url https://github.com/faberlang/apple.git \
+  --apple-branch main
+
+# Or a relative local checkout path (resolved relative to host/; absolute paths are rejected)
+./scripta/scaffold-ios-app \
+  --out ../my-app \
+  --name "My App" \
+  --route-namespace @example/my-app \
+  --bundle-id com.example.my-app \
+  --apple-path ../../apple
+```
+
+Generated projects contain a single `host/project.yml` resolving both `FaberRuntime` and `FaberApple` by dependency, with no checked-in generated Swift, no absolute checkout paths, and no signing defaults. The generator refuses to overwrite non-empty directories, files, or symlinks and produces deterministic output across destinations (including paths with spaces).
+
+Run the generated app's fast loop and unsigned Simulator build:
+
+```bash
+cd "/tmp/My App"
+faber check --package . && faber test --forbid-only .
+./scripta/build --target simulator
+```
+
+**Optional runtime Metal shaders:** The generated `host/project.yml` excludes `*.metal`, `**/*.metal`, `Shaders`, and `Shaders/**` from default compilation so builds require no Metal compiler toolchain. To bundle runtime-compiled `.metal` sources later, attach a non-`Resources` folder reference (such as `Shaders/` or `AppAssets/`) with `type: folder` and `buildPhase: resources`—never name a top-level iOS `.app` folder reference `Resources/`.
+
 ## Supported Platforms
 
 | Platform | Minimum OS |
