@@ -462,8 +462,19 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleNotify.requestAuthorization(callbackRoute: callbackRoute)
     }
 
+    @discardableResult
+    open func apple_notify_get_status(_ callbackRoute: String) throws -> Bool {
+        FaberAppleNotify.getStatus(callbackRoute: callbackRoute)
+    }
+
+    /// Legacy synchronous notification permission snapshot (`apple:notify/is_allowed`).
+    ///
+    /// Deprecated: returns a nonblocking cached snapshot (`false` on cold start) and never
+    /// queries `UNUserNotificationCenter` or prompts. Prefer `apple:notify/get_status`
+    /// (`apple_notify_get_status(_:)`) to refresh authorization state asynchronously.
+    /// Preserved for source compatibility.
     open func apple_notify_is_allowed() throws -> Bool {
-        FaberAppleNotify.isAllowed()
+        FaberAppleNotify.isAllowedSnapshot()
     }
 
     open func apple_notify_post(_ args: [String]) throws -> Bool {
@@ -963,6 +974,9 @@ open class FaberAppleHost: @unchecked Sendable {
             let cb: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             try apple_notify_request_auth(cb)
             return nil
+        case "apple:notify/get_status":
+            let cb: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_notify_get_status(cb)
         case "apple:notify/is_allowed":
             return try apple_notify_is_allowed()
         case "apple:notify/post":

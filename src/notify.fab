@@ -3,8 +3,19 @@ locale = "en"
 
 +++ faber
 # Cross-Apple user notifications (`apple:notify/*`), implemented by `FaberAppleHost` / `FaberAppleNotify`.
+#
+# Prefer `get_status` to inspect authorization state without prompting: it queries
+# `UNUserNotificationCenter.getNotificationSettings` asynchronously and delivers one of
+# `"authorized"`, `"provisional"`, `"ephemeral"`, `"denied"`, `"not_determined"`, or
+# `"unavailable"` serially on the main actor via `FaberAppleEvents`.
+#
+# `is_allowed` is preserved for source compatibility as a deprecated nonblocking snapshot:
+# it returns `false` on cold start until refreshed by `get_status` or `request_auth`, and
+# never queries `UNUserNotificationCenter` or prompts. Call `get_status` on launch and
+# lifecycle resume (`"active"`) to reflect Settings changes.
 
 answer 'apple:notify/request_auth' (string callback_route) external → void
+answer 'apple:notify/get_status' (string callback_route) external → bool
 answer 'apple:notify/is_allowed' () external → bool
 answer 'apple:notify/post' (list<string> args) external → bool
 answer 'apple:notify/remove' (string id) external → void
@@ -14,7 +25,16 @@ fn request_auth(string callback_route) → void {
     call 'apple:notify/request_auth' (callback_route) ⊥ pass
 }
 
+# Start a non-prompting asynchronous notification authorization status lookup.
+# Returns `false` synchronously when the host is unavailable or `callback_route` is blank/whitespace.
 @ public
+fn get_status(string callback_route) → bool {
+    return call 'apple:notify/get_status' (callback_route) ⊥ false
+}
+
+# Deprecated nonblocking snapshot of the last known notification authorization state.
+@ public
+@ faber deprecated { note = "snapshot only (false on cold start); use get_status to refresh authorization asynchronously" }
 fn is_allowed() → bool {
     return call 'apple:notify/is_allowed' ⊥ false
 }
