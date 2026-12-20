@@ -8,4 +8,6 @@ dist/
 target/
 examples/*/host/Generated*.swift
 examples/*/Generated*.swift
+examples/*/host/*.xcodeproj/
+examples/*/host/build/
 .faber-tools/

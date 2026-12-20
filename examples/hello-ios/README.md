@@ -1,6 +1,6 @@
 # hello-ios
 
-A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/apple.fab`, `src/main.fab`) that serves as the core for the iOS reference app. The XcodeGen SwiftUI shell is added in follow-up PRs.
+A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `src/lifecycle.fab`, `src/apple.fab`, `src/main.fab`) paired with a minimal Swift 6 XcodeGen iOS app shell (`host/project.yml`, `host/HelloIOSApp.swift`). Interactive store and event wiring and Simulator orchestration follow separately.
 
 ## Record Format
 
@@ -44,4 +44,49 @@ faber emit --package -t swift --library examples/hello-ios -o /tmp/GeneratedHell
 ./scripta/hello-ios-probe
 ```
 
-Generated Swift files such as `host/Generated*.swift` are ignored by `.gitignore`.
+## XcodeGen & Unsigned iOS Build
+
+`examples/hello-ios/host/project.yml` is the **only** project spec (generated `.xcodeproj`, generated Swift, products, and derived data are ignored by `.gitignore`).
+
+### Exact Commands
+
+```bash
+# Build both generic iOS Simulator and generic unsigned iPhoneOS (Debug)
+./scripta/build-hello-ios
+
+# Use the pinned isolated toolchain pair
+./scripta/bootstrap-toolchain --exec -- ./scripta/build-hello-ios
+
+# Override faber binary explicitly
+FABER=/path/to/faber ./scripta/build-hello-ios
+
+# Build a single target or explicit Simulator destination
+./scripta/build-hello-ios --target simulator
+./scripta/build-hello-ios --target device
+./scripta/build-hello-ios --target simulator --destination "platform=iOS Simulator,id=<UDID>"
+
+# Optional configuration and DerivedData override
+./scripta/build-hello-ios --configuration Release --derived-data /tmp/hello-ios-dd
+```
+
+### Scheme & Artifact Paths
+
+| Item | Value |
+| --- | --- |
+| Project spec | `examples/hello-ios/host/project.yml` |
+| Generated Xcode project | `examples/hello-ios/host/HelloIOS.xcodeproj` |
+| Generated Faber Swift library | `examples/hello-ios/host/GeneratedFaber.swift` |
+| Scheme | `HelloIOS` |
+| Bundle identifier | `org.faberlang.hello-ios` |
+| Deployment target / Swift mode | iOS `18.0`, `SWIFT_VERSION = 6.0` |
+| Default DerivedData | `examples/hello-ios/DerivedData` |
+| Simulator app bundle | `<derived-data>/Build/Products/<Configuration>-iphonesimulator/HelloIOS.app` |
+| Unsigned device app bundle | `<derived-data>/Build/Products/<Configuration>-iphoneos/HelloIOS.app` |
+
+### Build Behavior & Gotchas
+
+- **Emit before discovery:** `./scripta/build-hello-ios` removes any prior `host/GeneratedFaber.swift`, runs `faber check --package examples/hello-ios`, emits into a temporary staging file, validates freshness and required declarations, atomically installs `host/GeneratedFaber.swift`, and only then runs `xcodegen generate`. An emission error always fails the build without reusing stale output.
+- **Unsigned builds:** `xcodebuild` is invoked with `CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""`, so no GUI, Apple team, provisioning profile, or physical device is needed.
+- **Optional runtime `.metal` shaders:** `host/project.yml` excludes `**/*.metal` and `Shaders/**` from default source discovery so Xcode does not invoke `CompileMetalFile`. If you add runtime-compiled Metal shaders later, attach them as a folder reference (`type: folder`, `buildPhase: resources`) under a name such as `Shaders/` or `AppAssets/`—never name a bundle folder reference `Resources/` at the `.app` root on iOS.
+
+Generated Swift files such as `host/Generated*.swift`, generated `host/*.xcodeproj/`, `host/build/`, and `DerivedData/` are ignored by `.gitignore`.
