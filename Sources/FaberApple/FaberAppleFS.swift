@@ -1,4 +1,45 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// Parsed result of a checked single-attempt UTF-8 file read (`apple:fs/read_text_checked`).
+///
+/// Canonical wire payload encoding:
+/// - `.ok(text)` -> `"ok\n" + text` (an empty file encodes as `"ok\n"`).
+/// - `.missing` -> `"missing"` (returned only for a confirmed no-file error).
+/// - `.error(reason)` -> `"error\n" + reason`.
+public enum FaberAppleFSReadResult: Equatable, Sendable {
+    case ok(String)
+    case missing
+    case error(String)
+
+    /// Canonical wire payload returned by `apple:fs/read_text_checked`.
+    public var wirePayload: String {
+        switch self {
+        case .ok(let text):
+            return "ok\n" + text
+        case .missing:
+            return "missing"
+        case .error(let reason):
+            return reason.isEmpty ? "error\nread failed" : "error\n" + reason
+        }
+    }
+
+    /// Decode a canonical wire payload, returning `nil` for malformed or ambiguous strings.
+    public static func parse(_ wirePayload: String) -> FaberAppleFSReadResult? {
+        if wirePayload == "missing" {
+            return .missing
+        }
+        if wirePayload.hasPrefix("ok\n") {
+            return .ok(String(wirePayload.dropFirst(3)))
+        }
+        if wirePayload.hasPrefix("error\n") {
+            return .error(String(wirePayload.dropFirst(6)))
+        }
+        return nil
+    }
+}
 
 /// Cross-Apple filesystem helpers backing `apple:fs/*` routes.
 public enum FaberAppleFS {
@@ -11,6 +52,118 @@ public enum FaberAppleFS {
     public static func readText(_ path: String) -> String {
         let resolved = resolvePath(path)
         return (try? String(contentsOfFile: resolved, encoding: .utf8)) ?? ""
+    }
+
+    /// Read a UTF-8 text file once and return an unambiguous status payload (`apple:fs/read_text_checked`).
+    ///
+    /// - `"ok\n" + text` for a readable UTF-8 file (including empty `""` -> `"ok\n"`).
+    /// - `"missing"` only for a confirmed no-file error (`ENOENT` / `CocoaError.fileReadNoSuchFile`).
+    /// - `"error\n" + reason` for invalid paths, invalid UTF-8, directories, permission denial, or any other I/O error.
+    ///
+    /// Performs a single read with strict UTF-8 decoding and never runs an existence preflight.
+    public static func readTextChecked(_ path: String) -> String {
+        readTextChecked(path, readData: defaultReadData)
+    }
+
+    /// Injectable single-read variant of `readTextChecked(_:)` for deterministic fault testing.
+    public static func readTextChecked(
+        _ path: String,
+        readData: (String) throws -> Data
+    ) -> String {
+        guard !path.isEmpty, !path.utf8.contains(0) else {
+            return FaberAppleFSReadResult.error("invalid path").wirePayload
+        }
+        let resolved: String
+        if path.hasPrefix("~") {
+            let expanded = resolvePath(path)
+            resolved = path.hasSuffix("/") && !expanded.hasSuffix("/") ? expanded + "/" : expanded
+        } else {
+            resolved = path
+        }
+        guard !resolved.isEmpty, !resolved.utf8.contains(0) else {
+            return FaberAppleFSReadResult.error("invalid path").wirePayload
+        }
+        let data: Data
+        do {
+            data = try readData(resolved)
+        } catch {
+            return classifyReadError(error).wirePayload
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            return FaberAppleFSReadResult.error("invalid utf-8").wirePayload
+        }
+        return FaberAppleFSReadResult.ok(text).wirePayload
+    }
+
+    private static func defaultReadData(_ resolvedPath: String) throws -> Data {
+        #if canImport(Darwin)
+        let fd = resolvedPath.withCString { open($0, O_RDONLY | O_CLOEXEC) }
+        if fd < 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { close(fd) }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { raw in
+                read(fd, raw.baseAddress, raw.count)
+            }
+            if count > 0 {
+                data.append(buffer, count: count)
+            } else if count == 0 {
+                return data
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        #else
+        return try Data(contentsOf: URL(fileURLWithPath: resolvedPath))
+        #endif
+    }
+
+    private static func findPOSIXErrorCode(_ error: NSError) -> Int32? {
+        var current: NSError? = error
+        var depth = 0
+        while let err = current, depth < 8 {
+            if err.domain == NSPOSIXErrorDomain {
+                return Int32(err.code)
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return nil
+    }
+
+    private static func posixErrorMessage(_ code: Int32) -> String {
+        #if canImport(Darwin)
+        var buffer = [CChar](repeating: 0, count: 256)
+        if strerror_r(code, &buffer, buffer.count) == 0 {
+            let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            let message = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !message.isEmpty {
+                return message
+            }
+        }
+        #endif
+        return "posix error \(code)"
+    }
+
+    private static func classifyReadError(_ error: Error) -> FaberAppleFSReadResult {
+        let nsError = error as NSError
+        if let posixCode = findPOSIXErrorCode(nsError) {
+            if posixCode == ENOENT {
+                return .missing
+            }
+            return .error(posixErrorMessage(posixCode))
+        }
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.fileReadNoSuchFile.rawValue {
+            return .missing
+        }
+        let detail = nsError.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .error(detail.isEmpty ? "read failed" : detail)
     }
 
     /// Write UTF-8 text to a file, creating parent directories as needed.

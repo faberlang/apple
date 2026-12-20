@@ -12,3 +12,12 @@ fn probe_read_text(string path) → string {
 answer 'probe:read_text' (string path) → string {
     return probe_read_text(path)
 }
+
+@ public
+fn probe_read_text_checked(string path) → string {
+    return apple.read_text_checked(path)
+}
+
+answer 'probe:read_text_checked' (string path) → string {
+    return probe_read_text_checked(path)
+}
