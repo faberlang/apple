@@ -11,6 +11,7 @@ answer 'apple:app/unsubscribe_lifecycle' (string name) external → bool
 answer 'apple:ios/share' (list<string> args) external → string
 answer 'apple:keychain/get_checked' (list<string> args) external → bool
 answer 'apple:keychain/exists_checked' (list<string> args) external → bool
+answer 'apple:notify/get_status' (string callback_route) external → bool
 
 @ public
 fn read_text(string path) → string {
@@ -51,4 +52,9 @@ fn keychain_get_checked(string id, string service, string account, string callba
 @ public
 fn keychain_exists_checked(string id, string service, string account, string callback_route) → bool {
     return call 'apple:keychain/exists_checked' ([id, service, account, callback_route]) ⊥ false
+}
+
+@ public
+fn notify_get_status(string callback_route) → bool {
+    return call 'apple:notify/get_status' (callback_route) ⊥ false
 }

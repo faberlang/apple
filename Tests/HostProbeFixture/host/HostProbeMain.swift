@@ -101,7 +101,9 @@ struct HostProbeCLI {
             FaberSermo.reset()
             FaberAppleApp.resetLifecycle()
             FaberAppleKeychain.resetPendingLookups()
+            FaberAppleNotify.resetPendingLookups()
             defer {
+                FaberAppleNotify.resetPendingLookups()
                 FaberAppleKeychain.resetPendingLookups()
                 FaberAppleApp.resetLifecycle()
                 FaberSermo.reset()
@@ -240,6 +242,10 @@ struct HostProbeCLI {
             $0.name == "apple:keychain/get_checked" || $0.name == "apple:keychain/exists_checked"
         }) {
             verifyKeychainCheckedMatrix(context: context, record: record)
+        }
+
+        if selectedCases.contains(where: { $0.name == "apple:notify/get_status" }) {
+            verifyNotifyGetStatusMatrix(context: context, record: record)
         }
 
         if failed > 0 {
@@ -494,6 +500,36 @@ struct HostProbeCLI {
                             guard let value = try FaberSermo.answer(
                                 "@faberlang/apple-host-probe:keychain_exists_checked",
                                 opener: [reqID, service, account, cbRoute]
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:notify/get_status",
+                shortRoute: "apple:notify/get_status",
+                canonicalRoute: "@faberlang/apple:notify/get_status",
+                answerRoute: "@faberlang/apple-host-probe:notify_get_status",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let cbRoute = "@faberlang/apple-host-probe:notify_status_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: cbRoute,
+                        invokeWrapper: {
+                            String(probe_notify_get_status(callback_route: cbRoute))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:notify_get_status",
+                                opener: cbRoute
                             ) as? Bool else {
                                 throw ProbeError(message: "answer route did not return Bool")
                             }
@@ -1169,6 +1205,130 @@ struct HostProbeCLI {
             gate.signal()
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.08))
             try expect(cap.count == 0, "teardown must drop late callback")
+        }
+    }
+
+    private static func verifyNotifyGetStatusMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class CallbackCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [(payload: String, onMain: Bool)] = []
+
+            func append(_ payload: String) {
+                let onMain = Thread.isMainThread
+                lock.lock()
+                entries.append((payload: payload, onMain: onMain))
+                lock.unlock()
+            }
+
+            func clear() {
+                lock.lock()
+                entries.removeAll()
+                lock.unlock()
+            }
+
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries.count
+            }
+
+            var all: [(payload: String, onMain: Bool)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries
+            }
+        }
+
+        func pumpMain(until predicate: () -> Bool, timeout: TimeInterval = 2.0) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !predicate() && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            if !predicate() {
+                throw ProbeError(message: "timed out waiting for main-actor notification callback")
+            }
+        }
+
+        record("apple:notify/get_status :: matrix-generated-and-snapshot") {
+            let host = FaberAppleHost(defaultsSuiteName: context.suiteName)
+            let cap = CallbackCapture()
+            installFaberHost(host)
+            faberInstallRoutes()
+            FaberSermo.registerRoute("@test/probe:notify_cb") { opener in
+                cap.append((opener as? String) ?? "")
+                return nil
+            }
+
+            // Cold start snapshot is strictly false and nonblocking.
+            try expect(FaberAppleNotify.lastKnownStatus == nil, "cold start lastKnownStatus must be nil")
+            try expect(try host.apple_notify_is_allowed() == false, "cold start is_allowed must be false")
+
+            // Blank/whitespace callback routes are rejected synchronously without callbacks.
+            for blank in ["", "   ", "\n\t"] {
+                try expect(!probe_notify_get_status(callback_route: blank), "blank route must return false")
+                try expect(!(try host.apple_notify_get_status(blank)), "host blank route must return false")
+            }
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            try expect(cap.count == 0, "blank routes must not emit callbacks")
+
+            // Unbundled CLI host returns true and delivers exactly one main-actor "unavailable" reply.
+            let accepted = probe_notify_get_status(callback_route: "  @test/probe:notify_cb  ")
+            try expect(accepted, "generated probe_notify_get_status must return true")
+            try pumpMain(until: { cap.count == 1 })
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.03))
+            try expect(cap.count == 1, "expected exactly one reply, got \(cap.count)")
+            try expect(cap.all[0].onMain, "callback must run on main thread")
+            try expectEqual(cap.all[0].payload, "unavailable")
+            try expect(FaberAppleNotify.lastKnownStatus == .unavailable, "snapshot must update to unavailable")
+            try expect(try host.apple_notify_is_allowed() == false, "unavailable snapshot must keep is_allowed false")
+
+            // Teardown resets cached snapshot back to cold start.
+            FaberAppleNotify.resetPendingLookups()
+            try expect(FaberAppleNotify.lastKnownStatus == nil, "reset must clear lastKnownStatus")
+            try expect(try host.apple_notify_is_allowed() == false, "reset must return is_allowed to false")
+        }
+
+        record("apple:notify/get_status :: matrix-dynamic-short-and-canonical-and-malformed") {
+            let host = FaberAppleHost(defaultsSuiteName: context.suiteName)
+            let cap = CallbackCapture()
+            host.install()
+            FaberSermo.registerRoute("@test/probe:notify_dyn") { opener in
+                cap.append((opener as? String) ?? "")
+                return nil
+            }
+
+            let routes = [
+                "apple:notify/get_status",
+                "@faberlang/apple:notify/get_status",
+            ]
+            for route in routes {
+                cap.clear()
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(route, opener: 99).readBool()
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(route, opener: ["bad"]).readBool()
+                }
+                let blankResult = try FaberSermo.open(route, opener: "   ").readBool()
+                try expect(!blankResult, "\(route) must reject blank callback route")
+                try expect(cap.count == 0, "\(route) must not invoke callback on blank route")
+
+                let accepted = try FaberSermo.open(route, opener: "@test/probe:notify_dyn").readBool()
+                try expect(accepted, "\(route) must return true")
+                try pumpMain(until: { cap.count == 1 })
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.03))
+                try expect(cap.count == 1, "\(route) must emit exactly one callback")
+                try expect(cap.all[0].onMain, "\(route) callback must execute on main thread")
+                try expectEqual(cap.all[0].payload, "unavailable")
+
+                let allowed = try FaberSermo.open(
+                    route.replacingOccurrences(of: "get_status", with: "is_allowed")
+                ).readBool()
+                try expect(!allowed, "is_allowed snapshot must remain false when unavailable")
+            }
         }
     }
 }

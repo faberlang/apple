@@ -84,3 +84,12 @@ answer 'probe:keychain_exists_checked' (list<string> args) → bool {
     }
     return probe_keychain_exists_checked(args[0], args[1], args[2], args[3])
 }
+
+@ public
+fn probe_notify_get_status(string callback_route) → bool {
+    return apple.notify_get_status(callback_route)
+}
+
+answer 'probe:notify_get_status' (string callback_route) → bool {
+    return probe_notify_get_status(callback_route)
+}

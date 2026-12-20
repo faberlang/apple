@@ -16,7 +16,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:http/*`: asynchronous `URLSession` HTTP client with cancellation (`request`, `cancel`)
   - `apple:ws/*`: persistent bidirectional `URLSessionWebSocketTask` client (`connect`, `send`, `ping`, `close`, `state`)
   - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), shared lifecycle subscriptions (`subscribe_lifecycle`, `unsubscribe_lifecycle`), Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`), and SwiftUI state invalidation (`notify_ui`)
-  - `apple:notify/*`: `UNUserNotificationCenter` authorization, local notification posting with click callbacks, and removal (`request_auth`, `is_allowed`, `post`, `remove`)
+  - `apple:notify/*`: `UNUserNotificationCenter` non-prompting async status lookup (`get_status`), authorization request (`request_auth`), deprecated nonblocking snapshot (`is_allowed`), local notification posting with click callbacks (`post`), and removal (`remove`)
   - `apple:macos/menubar/*`: `NSStatusItem` button (`set_button`), declarative JSON `NSMenu` with click/open callbacks (`set_menu`), and `remove`
   - `apple:macos/window/*`: native `NSWindow` / floating utility & HUD `NSPanel` with `WKWebView` (JS→Faber `window.webkit.messageHandlers.faber.postMessage`) or native text mode (`open`, `set_content`, `set_title`, `set_frame`, `show`, `hide`, `close`, `is_visible`)
   - `apple:macos/hotkey/*`: global shortcuts via Carbon `RegisterEventHotKey` (`register`, `unregister`, `unregister_all`, `list`) and live `modifier_flags`
@@ -134,6 +134,30 @@ Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **vi
   4. Lock the device and trigger a background task or delayed lookup while locked (no user interaction allowed). Confirm both routes deliver `status: "error"`, `error_kind: "locked"`, `os_status: -25308` (`errSecInteractionNotAllowed`) without blocking the UI, logging the secret, or transitioning app state to signed-out/missing.
   5. Unlock the device, repeat both lookups, confirm `status: "ok"` returns the intact secret, and delete the disposable item afterward (confirming `status: "missing"`).
   6. For pre-first-unlock verification on `kSecAttrAccessibleAfterFirstUnlock` items (used by `FaberAppleKeychain.set`), reboot the signed device without entering the passcode and verify background behavior similarly reports `error_kind: "locked"` rather than `"missing"`.
+
+## Notification Authorization Status (`apple:notify/get_status`)
+
+Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** via `src/notify.fab`, `FaberAppleNotify`, `FaberAppleEvents`, and `FaberAppleHost` (both short `apple:notify/...` and canonical `@faberlang/apple:notify/...` names).
+
+| Route | Opener payload | Return | Faber wrapper (`src/notify.fab`) |
+| --- | --- | --- | --- |
+| `apple:notify/get_status` | `callback_route` (`string`) | `bool` | `get_status(string callback_route) → bool` |
+| `apple:notify/is_allowed` *(deprecated)* | none | `bool` | `is_allowed() → bool` |
+
+- **Non-prompting async lookup & `@MainActor` delivery:** `get_status` inspects `UNUserNotificationCenter.getNotificationSettings` without prompting and without any semaphore or synchronous wait. Every accepted lookup (including unbundled or missing-center environments) delivers **exactly one** serialized reply on `@MainActor` through `FaberAppleEvents.dispatch`.
+- **Callback status payload:** Registered `answer` routes receive one lowercase string token (`FaberAppleNotificationStatus.rawValue`):
+  - `"authorized"` — notifications permitted (`is_allowed` snapshot becomes `true`).
+  - `"provisional"` — quiet/provisional notifications permitted (`is_allowed` snapshot becomes `true`).
+  - `"ephemeral"` — temporary App Clip authorization on **iOS** (`#if os(iOS)`, `is_allowed` snapshot becomes `true`).
+  - `"denied"` — user denied notifications (`is_allowed` snapshot becomes `false`).
+  - `"not_determined"` — user has not yet been prompted (`is_allowed` snapshot becomes `false`).
+  - `"unavailable"` — unbundled CLI/test process (fails the `.app` / `.appex` bundle guard), missing notification center, unknown future status, or platform without `UserNotifications` (`is_allowed` snapshot becomes `false`).
+- **Deprecated nonblocking `is_allowed` snapshot:** `apple:notify/is_allowed` is preserved for source compatibility but deprecated (`@ faber deprecated` in `src/notify.fab`, `@available(*, deprecated, ...)` on `FaberAppleNotify.isAllowed()`). It never blocks or queries `UNUserNotificationCenter`:
+  - **Cold start:** returns `false` (`FaberAppleNotify.lastKnownStatus == nil`) until a `get_status` or `request_auth` call completes.
+  - **Refresh & monotonic ordering:** overlapping delayed `get_status` replies use monotonic generation numbers so an older reply never overwrites a newer cached snapshot, and duplicate completions are suppressed.
+  - **Authorization changes:** `request_auth` updates the snapshot on grant (`"authorized"`) or clean non-error denial (`"denied"`), superseding earlier in-flight lookups. Changes made in System Settings / Settings are not pushed automatically; call `get_status` on launch and on lifecycle resume (`"active"` via `apple:app/subscribe_lifecycle`).
+- **Failure behavior & teardown:** Wrong opener types throw `FaberSermoFault(kind: "wrong_type")`; blank or whitespace-only `callback_route` values return `false` synchronously without querying settings or emitting a callback. With no host installed, direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")` and `src/notify.fab` wrappers fall back to `false`. Call `FaberAppleNotify.resetPendingLookups()` on teardown or between tests to drop in-flight and queued late callbacks and reset the cached snapshot.
+- **Unchanged routes:** `apple:notify/request_auth`, `apple:notify/post` (including action click callbacks via `FaberAppleEvents`), and `apple:notify/remove` continue working with the same unbundled guard.
 
 ## iOS Scene Presentation Anchors
 
