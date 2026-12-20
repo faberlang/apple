@@ -386,6 +386,18 @@ else
 
     emit_and_verify_swift "$FABER_BIN" "hello-ios" "$ROOT/examples/hello-ios" "HelloIOS" \
         "import FaberRuntime" \
+        "public protocol FaberHost" \
+        "public func faberInstallRoutes()" \
+        "public func installFaberHost(_ host: any FaberHost)" \
+        "public func load_session(" \
+        "public func bootstrap_app(" \
+        "public func reload_session(" \
+        "public func session_phase(" \
+        "public func session_add_note(" \
+        "public func session_edit_note(" \
+        "public func session_delete_note(" \
+        "public func session_save(" \
+        "public func session_snapshot(" \
         "public func new_store(" \
         "public func load_store(" \
         "public func add_note(" \
@@ -404,6 +416,9 @@ else
 
     echo "==> Running generated host probe"
     FABER="$FABER_BIN" "$ROOT/scripta/host-probe"
+
+    echo "==> Running generated hello-ios host probe"
+    FABER="$FABER_BIN" "$ROOT/scripta/hello-ios-probe"
 fi
 
 if [[ "$STRICT" -eq 1 && "$SKIPPED_COUNT" -ne 0 ]]; then

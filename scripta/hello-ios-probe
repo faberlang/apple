@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+EXAMPLE="$ROOT/examples/hello-ios"
+HARNESS="$EXAMPLE/verify/HelloIOSHostTest.swift"
+KEEP_TEMP=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --keep-temp)
+            KEEP_TEMP=1
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: ./scripta/hello-ios-probe [--keep-temp]
+
+Emit examples/hello-ios with `faber emit --package -t swift --library` into a
+temporary directory, compile it under Swift 6 against the real FaberRuntime and
+FaberApple SwiftPM products (no SwiftUI or simulator required), and run the
+temporary-storage host, callback, timer, and byte-preservation checks.
+EOF
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown flag '$1'" >&2
+            exit 2
+            ;;
+    esac
+done
+
+FABER_BIN="${FABER:-$(command -v faber || true)}"
+if [[ -z "$FABER_BIN" || ! -x "$FABER_BIN" ]]; then
+    echo "ERROR: faber CLI not found (set FABER or add faber to PATH)" >&2
+    exit 1
+fi
+
+if ! command -v swift >/dev/null 2>&1; then
+    echo "ERROR: swift CLI not found in PATH" >&2
+    exit 1
+fi
+
+TMP="$(mktemp -d)"
+cleanup() {
+    if [[ "$KEEP_TEMP" -eq 1 ]]; then
+        echo "==> Keeping temporary directory: $TMP"
+    else
+        python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP"
+    fi
+}
+trap cleanup EXIT
+
+PKG_DIR="$TMP/HelloIOSHostTestPackage"
+SRC_DIR="$PKG_DIR/Sources/HelloIOSHostTest"
+SCRATCH_DIR="$TMP/swift-build"
+GENERATED="$SRC_DIR/GeneratedHelloIOS.swift"
+mkdir -p "$SRC_DIR"
+
+echo "==> Checking and testing examples/hello-ios with $("$FABER_BIN" --version)"
+"$FABER_BIN" check "$EXAMPLE/src/main.fab"
+"$FABER_BIN" test "$EXAMPLE"
+
+echo "==> Emitting Swift 6 library to temporary path"
+"$FABER_BIN" emit --package -t swift --library "$EXAMPLE" -o "$GENERATED"
+
+if [[ ! -s "$GENERATED" ]]; then
+    echo "ERROR: emitted Swift file is empty: $GENERATED" >&2
+    exit 1
+fi
+
+cp "$HARNESS" "$SRC_DIR/HelloIOSHostTest.swift"
+
+PKG_ID="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]')"
+cat > "$PKG_DIR/Package.swift" <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "HelloIOSHostTestRunner",
+    platforms: [
+        .macOS("15.0"),
+    ],
+    dependencies: [
+        .package(path: "$ROOT"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "HelloIOSHostTest",
+            dependencies: [
+                .product(name: "FaberRuntime", package: "$PKG_ID"),
+                .product(name: "FaberApple", package: "$PKG_ID"),
+            ],
+            path: "Sources/HelloIOSHostTest",
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
+    ]
+)
+EOF
+
+echo "==> Building and running HelloIOSHostTest under Swift 6"
+swift run \
+    --package-path "$PKG_DIR" \
+    --scratch-path "$SCRATCH_DIR" \
+    HelloIOSHostTest
