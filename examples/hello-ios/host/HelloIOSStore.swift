@@ -21,7 +21,11 @@ final class HelloIOSProcessBootstrap {
     init(
         installer: @escaping () -> Void = {
             faberInstallRoutes()
+            #if DEBUG && targetEnvironment(simulator)
+            installFaberHost(HelloIOSSmokeBridge.shared.makeHost())
+            #else
             installFaberHost(FaberAppleHost(logSubsystem: APP_STORAGE_DIR))
+            #endif
         }
     ) {
         self.installer = installer
@@ -155,6 +159,9 @@ final class HelloIOSStore {
     func prepare() {
         bootstrap.installIfNeeded()
         startObserving()
+        #if DEBUG && targetEnvironment(simulator)
+        HelloIOSSmokeBridge.shared.attach(to: self)
+        #endif
     }
 
     /// Register this store's single token-based UI invalidation observer if not already active.
@@ -228,6 +235,9 @@ final class HelloIOSStore {
     func refreshSnapshot() {
         guard let current = session else { return }
         snapshot = session_snapshot(session: current)
+        #if DEBUG && targetEnvironment(simulator)
+        HelloIOSSmokeBridge.shared.recordSnapshot(from: self)
+        #endif
     }
 
     private func handleInvalidation(topic: String) {

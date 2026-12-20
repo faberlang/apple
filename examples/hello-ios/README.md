@@ -117,9 +117,35 @@ Common options:
 # Relaunch an existing isolated install while verifying container retention
 ./scripta/run-hello-ios-simulator --isolated --relaunch
 
-# Fixture tests for the selector and launch orchestration (no simulator required)
+# Fixture tests for the selector, launch orchestration, and smoke assertions (no simulator required)
 python3 -m unittest discover -s scripta/tests -v
 ```
+
+## Unattended Simulator Smoke Verification
+
+`./scripta/smoke-hello-ios-simulator` runs an unattended end-to-end verification pass against a single selected iOS 18+ simulator UDID under an isolated test bundle ID (default: `org.faberlang.hello-ios.smoke`). Pass/fail decisions are driven solely by bounded polling of actual generated-state snapshots (`HelloIOSSmokeBridge`, compiled strictly under `#if DEBUG && targetEnvironment(simulator)` and completely inert unless `HELLO_IOS_SMOKE_SUBDIR` and `HELLO_IOS_SMOKE_RUN_ID` are set) and exact on-disk byte comparisons — never screenshots or fixed sleeps.
+
+```bash
+# Full build + install + smoke verification
+./scripta/bootstrap-toolchain --exec -- ./scripta/smoke-hello-ios-simulator
+
+# Reuse an explicit simulator UDID and save per-phase artifacts to a chosen directory
+./scripta/smoke-hello-ios-simulator --udid <UDID> --artifacts-dir /tmp/hello-ios-smoke-out
+
+# Negative control (simulates a frozen heartbeat in Debug Simulator smoke mode)
+./scripta/smoke-hello-ios-simulator --skip-build --fault frozen-tick --tick-timeout 5 --artifacts-dir /tmp/hello-ios-smoke-neg
+```
+
+Verified phases:
+
+1. `01-live-heartbeat`: launches fresh isolated app, waits for `tickCount >= 1` and then a subsequent advance, asserts single live `heartbeat-1` ownership, and confirms ticks never dirty the store.
+2. `02-background-resume`: backgrounds the app (`com.apple.Preferences`), asserts timer stops cleanly and seed flush completes, resumes the same PID, asserts the next timer generation owns the sole active timer, and waits for live ticks and UI invalidations to advance again.
+3. `03-add-and-save-note`: runs the normal `HelloIOSStore.addNote` and `save` paths with a run-unique title/body token, awaits acknowledgement (`dirty == false`, `lastSavedRevision == revision`, `loadState == "loaded"`), and verifies the persisted `notes.v1` bytes on disk.
+4. `04-relaunch-persistence`: terminates via `simctl`, confirms the data container is retained with no reinstall or reseeding, relaunches a new PID, and asserts `loadState == "loaded"` with the exact run-unique note.
+5. `05-corrupt-utf8-preservation`: with the app stopped, injects raw `ff fe fd`, asserts protected error load, backgrounds and awaits processing, terminates and compares exact bytes, relaunches, asserts protected error load again, terminates, and compares exact bytes again.
+6. `06-corrupt-mixed-preservation`: repeats the same exact-byte preservation cycle with a valid row followed by a malformed row (`v1\n1\tGood\tValid row\nmalformed-without-tabs\n`).
+
+Each phase writes `state.json`, `events.jsonl`, `notes.v1.bin` (when present), and a best-effort diagnostic `screenshot.png` into `<artifacts-dir>/phases/<phase>/`; corrupt-file phases and any failure/timeout also capture `logs.txt` and `summary.json`.
 
 ### Scheme & Artifact Paths
 
