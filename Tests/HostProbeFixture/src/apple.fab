@@ -18,6 +18,9 @@ answer 'apple:notify/get_status' (string callback_route) external → bool
 answer 'apple:url/open' (string url) external → bool
 answer 'apple:url/subscribe_inbound' (list<string> args) external → bool
 answer 'apple:url/unsubscribe_inbound' (string name) external → bool
+answer 'apple:net/subscribe' (list<string> args) external → bool
+answer 'apple:net/unsubscribe' (string name) external → bool
+answer 'apple:net/current' () external → string
 
 @ public
 fn read_text(string path) → string {
@@ -93,4 +96,19 @@ fn url_subscribe_inbound(string name, string callback_route) → bool {
 @ public
 fn url_unsubscribe_inbound(string name) → bool {
     return call 'apple:url/unsubscribe_inbound' (name) ⊥ false
+}
+
+@ public
+fn net_subscribe(string name, string callback_route) → bool {
+    return call 'apple:net/subscribe' ([name, callback_route]) ⊥ false
+}
+
+@ public
+fn net_unsubscribe(string name) → bool {
+    return call 'apple:net/unsubscribe' (name) ⊥ false
+}
+
+@ public
+fn net_current() → string {
+    return call 'apple:net/current' ⊥ «{"interfaces":[],"is_constrained":false,"is_expensive":false,"observed":false,"sequence":0,"status":"unavailable"}»
 }

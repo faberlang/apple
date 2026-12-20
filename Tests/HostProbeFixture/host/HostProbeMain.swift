@@ -103,7 +103,9 @@ struct HostProbeCLI {
             FaberAppleApp.resetLifecycle()
             FaberAppleKeychain.resetPendingLookups()
             FaberAppleNotify.resetPendingLookups()
+            FaberAppleNet.reset()
             defer {
+                FaberAppleNet.reset()
                 FaberAppleNotify.resetPendingLookups()
                 FaberAppleKeychain.resetPendingLookups()
                 FaberAppleApp.resetLifecycle()
@@ -259,6 +261,12 @@ struct HostProbeCLI {
             $0.name == "apple:url/subscribe_inbound" || $0.name == "apple:url/unsubscribe_inbound"
         }) {
             verifyInboundURLMatrix(context: context, record: record)
+        }
+
+        if selectedCases.contains(where: {
+            $0.name == "apple:net/subscribe" || $0.name == "apple:net/unsubscribe"
+        }) {
+            verifyNetMatrix(context: context, record: record)
         }
 
         if failed > 0 {
@@ -667,6 +675,73 @@ struct HostProbeCLI {
                             _ = FaberAppleURL.subscribeInbound(name: subName, callbackRoute: cbRoute)
                             guard let value = try FaberSermo.answer(
                                 "@faberlang/apple-host-probe:url_unsubscribe_inbound",
+                                opener: subName
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:net/subscribe",
+                shortRoute: "apple:net/subscribe",
+                canonicalRoute: "@faberlang/apple:net/subscribe",
+                answerRoute: "@faberlang/apple-host-probe:net_subscribe",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let subName = "probe.net.sub"
+                    let cbRoute = "@faberlang/apple-host-probe:net_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: [subName, cbRoute],
+                        invokeWrapper: {
+                            String(probe_net_subscribe(name: subName, callback_route: cbRoute))
+                        },
+                        invokeAnswerRoute: {
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:net_subscribe",
+                                opener: [subName, cbRoute]
+                            ) as? Bool else {
+                                throw ProbeError(message: "answer route did not return Bool")
+                            }
+                            return String(value)
+                        },
+                        readResult: { sermo in
+                            String(try sermo.readBool())
+                        }
+                    )
+                }
+            ),
+            RouteProbeCase(
+                name: "apple:net/unsubscribe",
+                shortRoute: "apple:net/unsubscribe",
+                canonicalRoute: "@faberlang/apple:net/unsubscribe",
+                answerRoute: "@faberlang/apple-host-probe:net_unsubscribe",
+                wrapperFallback: "false",
+                wrongOpener: 42,
+                prepare: { _ in
+                    let subName = "probe.net.unsub"
+                    let cbRoute = "@faberlang/apple-host-probe:net_cb"
+                    return RouteProbeExecution(
+                        expected: "true",
+                        validOpener: subName,
+                        prepareDynamic: {
+                            _ = FaberAppleNet.subscribe(name: subName, callbackRoute: cbRoute)
+                        },
+                        invokeWrapper: {
+                            _ = FaberAppleNet.subscribe(name: subName, callbackRoute: cbRoute)
+                            return String(probe_net_unsubscribe(name: subName))
+                        },
+                        invokeAnswerRoute: {
+                            _ = FaberAppleNet.subscribe(name: subName, callbackRoute: cbRoute)
+                            guard let value = try FaberSermo.answer(
+                                "@faberlang/apple-host-probe:net_unsubscribe",
                                 opener: subName
                             ) as? Bool else {
                                 throw ProbeError(message: "answer route did not return Bool")
@@ -1727,6 +1802,178 @@ struct HostProbeCLI {
                 try expectFault(kind: "wrong_type") {
                     _ = try FaberSermo.open(route, opener: 42).readText()
                 }
+            }
+        }
+    }
+
+    private static func verifyNetMatrix(
+        context: RouteProbeContext,
+        record: (String, () throws -> Void) -> Void
+    ) {
+        final class CallbackCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [(payload: String, onMain: Bool)] = []
+
+            func append(_ payload: String) {
+                let onMain = Thread.isMainThread
+                lock.lock()
+                entries.append((payload: payload, onMain: onMain))
+                lock.unlock()
+            }
+
+            func clear() {
+                lock.lock()
+                entries.removeAll()
+                lock.unlock()
+            }
+
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries.count
+            }
+
+            var all: [(payload: String, onMain: Bool)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries
+            }
+        }
+
+        func pumpMain(until predicate: () -> Bool, timeout: TimeInterval = 5.0) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !predicate() && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            if !predicate() {
+                throw ProbeError(message: "timed out waiting for main-actor network path callback")
+            }
+        }
+
+        record("apple:net :: matrix-generated-real-monitor-and-fallback") {
+            let host = FaberAppleHost(defaultsSuiteName: context.suiteName)
+            let v1 = CallbackCapture()
+            let v2 = CallbackCapture()
+
+            // No-host fallback for current() distinguishes host unavailability from offline.
+            faberInstallRoutes()
+            let fallbackJSON = probe_net_current()
+            guard let fallback = FaberAppleNet.decodeCurrentSnapshot(fallbackJSON) else {
+                throw ProbeError(message: "failed to decode no-host net_current fallback: \(fallbackJSON)")
+            }
+            try expect(!fallback.observed, "no-host fallback must have observed=false")
+            try expectEqual(fallback.status, "unavailable")
+
+            installFaberHost(host)
+            FaberSermo.registerRoute("@test/probe:net_v1") { opener in
+                v1.append((opener as? String) ?? "")
+                return nil
+            }
+            FaberSermo.registerRoute("@test/probe:net_v2") { opener in
+                v2.append((opener as? String) ?? "")
+                return nil
+            }
+
+            // Before first observation: pending, NOT offline (unsatisfied).
+            guard let pending = FaberAppleNet.decodeCurrentSnapshot(probe_net_current()) else {
+                throw ProbeError(message: "failed to decode initial probe_net_current")
+            }
+            try expect(pending == .pending, "initial snapshot must be pending, got \(pending)")
+
+            // Blank inputs fail closed without starting monitor.
+            try expect(!probe_net_subscribe(name: "  ", callback_route: "@test/probe:net_v1"), "blank name rejected")
+            try expect(!probe_net_subscribe(name: "main", callback_route: "  "), "blank route rejected")
+            try expect(!probe_net_unsubscribe(name: "  "), "blank unsubscribe rejected")
+            try expect(!FaberAppleNet.isMonitoring, "blank subscribe must not start monitor")
+
+            // Subscribe via generated FaberHost call -> real NWPathMonitor starts & reports on main actor.
+            try expect(probe_net_subscribe(name: "main", callback_route: "@test/probe:net_v1"), "subscribe must succeed")
+            try expect(FaberAppleNet.isMonitoring, "monitor must be active after subscribe")
+            try pumpMain(until: { v1.count >= 1 })
+            try expect(v1.all.allSatisfy(\.onMain), "net callback must run on main thread")
+            guard let ev1 = FaberAppleNet.decodeEvent(v1.all[0].payload) else {
+                throw ProbeError(message: "failed to decode net event: \(v1.all[0].payload)")
+            }
+            try expectEqual(ev1.name, "main")
+            try expect(!ev1.subscriptionID.isEmpty, "subscription_id must be non-empty")
+            try expect(ev1.sequence >= 1, "sequence must be >= 1")
+            try expect(ev1.status != .unavailable, "real Apple host monitor must not report unavailable")
+
+            // Generated answer route for probe:net_current reflects observed state.
+            guard let answerJSON = try FaberSermo.answer("@faberlang/apple-host-probe:net_current") as? String,
+                  let observed = FaberAppleNet.decodeCurrentSnapshot(answerJSON)
+            else {
+                throw ProbeError(message: "answer route probe:net_current did not return decodable JSON")
+            }
+            try expect(observed.observed, "snapshot must report observed=true after first event")
+            try expect(observed.status != "pending", "observed status must not remain pending")
+            try expectEqual(observed.status, ev1.status.rawValue)
+
+            // Replace subscription via generated call -> v2 gets immediate initial delivery with new subscription_id.
+            try expect(probe_net_subscribe(name: "main", callback_route: "@test/probe:net_v2"), "replace must succeed")
+            try pumpMain(until: { v2.count >= 1 })
+            try expect(v2.all.allSatisfy(\.onMain), "replacement callback must run on main thread")
+            guard let ev2 = FaberAppleNet.decodeEvent(v2.all[0].payload) else {
+                throw ProbeError(message: "failed to decode replacement net event: \(v2.all[0].payload)")
+            }
+            try expect(ev2.subscriptionID != ev1.subscriptionID, "replacement must issue new subscription_id")
+            try expect(ev2.sequence > ev1.sequence, "replacement initial event must advance sequence")
+
+            // Unsubscribe stops monitor & resets current back to pending.
+            try expect(probe_net_unsubscribe(name: "main"), "unsubscribe must succeed")
+            try expect(!probe_net_unsubscribe(name: "main"), "repeat unsubscribe must return false")
+            try expect(!FaberAppleNet.isMonitoring, "last unsubscribe must stop monitor")
+            guard let stopped = FaberAppleNet.decodeCurrentSnapshot(probe_net_current()) else {
+                throw ProbeError(message: "failed to decode stopped probe_net_current")
+            }
+            try expect(stopped == .pending, "stopped snapshot must return to pending")
+        }
+
+        record("apple:net :: matrix-dynamic-short-and-canonical-and-malformed") {
+            let host = FaberAppleHost(defaultsSuiteName: context.suiteName)
+            let cap = CallbackCapture()
+            host.install()
+            FaberSermo.registerRoute("@test/probe:net_dyn") { opener in
+                cap.append((opener as? String) ?? "")
+                return nil
+            }
+
+            let pairs = [
+                (sub: "apple:net/subscribe", unsub: "apple:net/unsubscribe", cur: "apple:net/current", name: "dyn-short"),
+                (sub: "@faberlang/apple:net/subscribe", unsub: "@faberlang/apple:net/unsubscribe", cur: "@faberlang/apple:net/current", name: "dyn-canon"),
+            ]
+            for pair in pairs {
+                cap.clear()
+                for badArgs in [[], ["only-name"]] {
+                    try expectFault(kind: "invalid_argument") {
+                        _ = try FaberSermo.open(pair.sub, opener: badArgs).readBool()
+                    }
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(pair.sub, opener: 42).readBool()
+                }
+                try expectFault(kind: "wrong_type") {
+                    _ = try FaberSermo.open(pair.unsub, opener: 42).readBool()
+                }
+
+                let ok = try FaberSermo.open(pair.sub, opener: [pair.name, "@test/probe:net_dyn"]).readBool()
+                try expect(ok, "\(pair.sub) must return true")
+                try pumpMain(until: { cap.count >= 1 })
+                try expect(cap.all.allSatisfy(\.onMain), "\(pair.sub) callback must run on main thread")
+                guard let ev = FaberAppleNet.decodeEvent(cap.all[0].payload) else {
+                    throw ProbeError(message: "\(pair.sub) payload failed decoding: \(cap.all[0].payload)")
+                }
+                try expectEqual(ev.name, pair.name)
+
+                let curJSON = try FaberSermo.open(pair.cur).readText()
+                guard let cur = FaberAppleNet.decodeCurrentSnapshot(curJSON) else {
+                    throw ProbeError(message: "\(pair.cur) payload failed decoding: \(curJSON)")
+                }
+                try expect(cur.observed, "\(pair.cur) must report observed=true")
+
+                try expect(try FaberSermo.open(pair.unsub, opener: pair.name).readBool(), "\(pair.unsub) must return true")
+                try expect(!(try FaberSermo.open(pair.unsub, opener: pair.name).readBool()), "\(pair.unsub) repeat must return false")
+                try expect(!FaberAppleNet.isMonitoring, "\(pair.unsub) must stop monitor")
             }
         }
     }

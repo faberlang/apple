@@ -1,0 +1,46 @@
++++ toml
+locale = "en"
+
++++ faber
+# Cross-Apple advisory network path monitoring (`apple:net/*`),
+# implemented by `FaberAppleHost` / `FaberAppleNet` over `NWPathMonitor`.
+#
+# Monitoring is strictly advisory: it never gates `apple:http/*` or `apple:ws/*`
+# requests and never triggers automatic reconnection.
+#
+# Subscribing starts the underlying monitor on the first active subscription and
+# delivers ordered JSON snapshots (`FaberAppleNetEvent`) serially on `@MainActor`
+# through `FaberAppleEvents`. Unsubscribing the last active subscription stops the
+# monitor and clears the cached observation.
+#
+# `current` returns a non-blocking JSON snapshot (`FaberAppleNetCurrentSnapshot`)
+# that distinguishes no first observation (`observed: false, status: "pending"`)
+# from offline (`observed: true, status: "unsatisfied"`) and unavailable
+# (`observed: true, status: "unavailable"`).
+
+answer 'apple:net/subscribe' (list<string> args) external → bool
+answer 'apple:net/unsubscribe' (string name) external → bool
+answer 'apple:net/current' () external → string
+
+# Start or replace a named advisory network path subscription.
+# Returns `false` synchronously when the host is unavailable or `name` / `callback_route` is blank.
+@ public
+fn subscribe(string name, string callback_route) → bool {
+    return call 'apple:net/subscribe' ([name, callback_route]) ⊥ false
+}
+
+# Remove a named network path subscription.
+# Returns `true` if removed, or `false` if absent, blank, or host unavailable.
+@ public
+fn unsubscribe(string name) → bool {
+    return call 'apple:net/unsubscribe' (name) ⊥ false
+}
+
+# Return the current non-blocking network path snapshot as JSON.
+# Distinguishes unobserved (`observed: false, status: "pending"`), offline
+# (`observed: true, status: "unsatisfied"`), and unavailable host fallback
+# (`observed: false, status: "unavailable"`).
+@ public
+fn current() → string {
+    return call 'apple:net/current' ⊥ «{"interfaces":[],"is_constrained":false,"is_expensive":false,"observed":false,"sequence":0,"status":"unavailable"}»
+}

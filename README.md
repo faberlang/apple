@@ -15,6 +15,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:json/*`: Foundation-backed dot-path JSON inspection and quoting (`has`, `get`, `len`, `raw`, `quote`)
   - `apple:http/*`: asynchronous `URLSession` HTTP client with cancellation (`request`, `cancel`)
   - `apple:ws/*`: persistent bidirectional `URLSessionWebSocketTask` client (`connect`, `send`, `ping`, `close`, `state`)
+  - `apple:net/*`: advisory `NWPathMonitor` subscriptions with ordered snapshots (`subscribe`, `unsubscribe`, `current`) — never gates requests or auto-reconnects
   - `apple:app/*`: app runloop (`run`), activation policy (`set_policy`), `activate`, `quit`, named timers (`start_timer`, `stop_timer`), shared lifecycle subscriptions (`subscribe_lifecycle`, `unsubscribe_lifecycle`), Launch at Login (`launch_at_login_status`, `set_launch_at_login` via `SMAppService.mainApp`), and SwiftUI state invalidation (`notify_ui`)
   - `apple:notify/*`: `UNUserNotificationCenter` non-prompting async status lookup (`get_status`), authorization request (`request_auth`), deprecated nonblocking snapshot (`is_allowed`), local notification posting with click callbacks (`post`), and removal (`remove`)
   - `apple:macos/menubar/*`: `NSStatusItem` button (`set_button`), declarative JSON `NSMenu` with click/open callbacks (`set_menu`), and `remove`
@@ -24,7 +25,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
   - `apple:macos/process/*`: managed child process groups with isolated pgid, line-buffered stdout/stderr streaming, stdin piping, group signaling, and automatic shutdown on `quit` (`spawn`, `write_stdin`, `close_stdin`, `signal`, `is_running`, `list`)
   - `apple:ios/share`: iOS-only `UIActivityViewController` share sheet for text and `http`/`https` URLs, anchored strictly to the originating scene (with valid iPad popover anchor) and returning correlated completion events via `FaberAppleEvents`
   - `apple:ios/haptics/*`: iOS-only UIKit feedback generators (`selection`, `impact`, `notification`) invoked on `@MainActor`, returning explicit acceptance vs invalid/unsupported results without implying perceptible hardware vibration
-- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`) under route namespace `@faberlang/apple`.
+- **`src/*.fab`**: Reference Faber route contracts (`os.fab`, `fs.fab`, `defaults.fab`, `keychain.fab`, `clipboard.fab`, `url.fab`, `json.fab`, `http.fab`, `ws.fab`, `net.fab`, `app.fab`, `notify.fab`, `menubar.fab`, `window.fab`, `hotkey.fab`, `windows.fab`, `process.fab`, `share.fab`, `haptics.fab`) under route namespace `@faberlang/apple`.
 - **`examples/hello-apple/`**: Complete multi-module Faber package + cross-platform macOS & iOS SwiftUI app demonstrating bidirectional Swift ↔ Faber integration.
 - **`Tests/HostProbeFixture/`**: Reusable Swift 6 CLI probe exercising freshly emitted `FaberHost` bindings and dynamic `FaberAppleHost.dispatch` routing against the real `FaberRuntime` and `FaberApple` products.
 
@@ -149,6 +150,38 @@ Automated tests and Simulator runs exercise `FaberAppleURL.reportUserActivity(_:
 2. Add the **Associated Domains** capability (`com.apple.developer.associated-domains` entitlement) containing `applinks:<domain>` to your signed app target and regenerate provisioning profiles.
 3. Build and install the signed app on a physical device (or a Simulator configured with a live AASA server and `applinks:<domain>?mode=developer` during development).
 4. Confirm link association with `swcutil` / `xcrun simctl spawn <udid> swcutil` or on-device Settings diagnostics, then open an `https://<domain>/...` link from Messages/Notes/Safari (both cold start and running app) and verify the app opens and delivers a single `FaberAppleInboundURLEvent` with `source: "universal_link"`, intact percent-encoding/query/fragment, and no sensitive URL contents in logs.
+
+## Advisory Network Path Monitoring (`apple:net/*`)
+
+Available on **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** via `src/net.fab`, `FaberAppleNet`, `FaberAppleEvents`, and `FaberAppleHost` (both short `apple:net/...` and canonical `@faberlang/apple:net/...` names).
+
+| Route | Opener payload | Return | Faber wrapper (`src/net.fab`) |
+| --- | --- | --- | --- |
+| `apple:net/subscribe` | `[name, callback_route]` (`list<string>`) | `bool` | `subscribe(string name, string callback_route) → bool` |
+| `apple:net/unsubscribe` | `name` (`string`) | `bool` | `unsubscribe(string name) → bool` |
+| `apple:net/current` | none | `string` (JSON) | `current() → string` |
+
+- **Advisory only:** `apple:net/*` never gates `apple:http/*` or `apple:ws/*` requests and never triggers automatic reconnection. Apps decide how to react to path updates.
+- **Start/stop lifecycle & initial delivery:** Registering the first active subscription starts a single shared `NWPathMonitor` on a background queue. Removing the last active subscription cancels the monitor and resets cached state back to unobserved (`"pending"`).
+  - Subscribing **before** the first observation arrives registers silently and emits no synthetic `"unsatisfied"` (offline) event.
+  - Subscribing or replacing a subscription **after** an observation has been recorded immediately delivers the latest snapshot as the initial event with a new `subscription_id` and strictly advancing `sequence`.
+- **Event payload JSON (`FaberAppleNetEvent`, delivered serially on `@MainActor` via `FaberAppleEvents`):**
+  ```json
+  {"interfaces":["cellular","wifi"],"is_constrained":false,"is_expensive":true,"name":"main","sequence":2,"status":"satisfied","subscription_id":"550E8400-E29B-41D4-A716-446655440000"}
+  ```
+  - `name`: trimmed caller subscription name.
+  - `subscription_id`: unique UUID string regenerated on each `subscribe` call (including replacements and restarts).
+  - `sequence`: monotonically increasing integer (`UInt64`, starting at `1`) guaranteeing ordered delivery and stale-event rejection.
+  - `status`: `"satisfied"`, `"unsatisfied"`, `"requires_connection"`, `"unavailable"` (when `Network` or monitor provider is unavailable), or `"unknown"` (`@unknown default`). Modeled independently from `interfaces` and cost flags.
+  - `interfaces`: sorted, deduplicated array of active interface types (`"wifi"`, `"cellular"`, `"wired_ethernet"`, `"loopback"`, `"other"`, or `"unknown"` for future `@unknown default` types).
+  - `is_expensive` / `is_constrained`: booleans from `NWPath`. Cost-only changes (same `status` and `interfaces` with flipped `is_expensive` or `is_constrained`) emit a new ordered update; exact duplicates are collapsed.
+- **Current snapshot JSON (`apple:net/current`, `FaberAppleNetCurrentSnapshot`):**
+  ```json
+  {"interfaces":[],"is_constrained":false,"is_expensive":false,"observed":false,"sequence":0,"status":"pending"}
+  ```
+  - Distinguishes **no first observation** (`observed: false, status: "pending"`), **confirmed offline** (`observed: true, status: "unsatisfied"`), **unavailable monitor** (`observed: true, status: "unavailable"`), and **no-host wrapper fallback** (`observed: false, status: "unavailable"`).
+- **Replacement, teardown & late-event suppression:** Replacing a subscription with the same trimmed `name` issues a new `subscription_id`, stops deliveries to the previous route, and drops queued late events for the replaced token on `@MainActor`. Unsubscribing removes the subscription (`true` once, `false` if absent or blank), and removing the last subscription cancels the monitor so late callbacks from the stopped monitor are rejected even across restarts. Call `FaberAppleNet.reset()` on teardown or between tests.
+- **Failure behavior:** Wrong opener types throw `FaberSermoFault(kind: "wrong_type")`; lists with fewer than two elements passed to `apple:net/subscribe` throw `FaberSermoFault(kind: "invalid_argument")`; blank or whitespace-only `name` / `callback_route` values return `false` synchronously without starting the monitor or mutating existing subscriptions. With no host installed, direct `FaberSermo.open` fails closed with `FaberSermoFault(kind: "unavailable")`, while `src/net.fab` wrappers fall back to `false` (or the `observed: false, status: "unavailable"` JSON snapshot for `current()`).
 
 ## Checked File Reads (`apple:fs/read_text_checked`)
 
