@@ -398,6 +398,26 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleWebSocket.state(id: id)
     }
 
+    // MARK: - apple:net/*
+
+    open func apple_net_subscribe(_ args: [String]) throws -> Bool {
+        guard args.count >= 2 else {
+            throw FaberSermoFault(
+                kind: "invalid_argument",
+                message: "apple:net/subscribe expects [name, callbackRoute]"
+            )
+        }
+        return FaberAppleNet.subscribe(name: args[0], callbackRoute: args[1])
+    }
+
+    open func apple_net_unsubscribe(_ name: String) throws -> Bool {
+        FaberAppleNet.unsubscribe(name: name)
+    }
+
+    open func apple_net_current() throws -> String {
+        FaberAppleNet.currentJSON()
+    }
+
     // MARK: - apple:app/*
 
     open func apple_app_run(_ args: [String]) throws {
@@ -965,6 +985,14 @@ open class FaberAppleHost: @unchecked Sendable {
         case "apple:ws/state":
             let id: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             return try apple_ws_state(id)
+        case "apple:net/subscribe":
+            let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
+            return try apple_net_subscribe(args)
+        case "apple:net/unsubscribe":
+            let name: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
+            return try apple_net_unsubscribe(name)
+        case "apple:net/current":
+            return try apple_net_current()
         case "apple:app/run":
             let args: [String] = try FaberSermo.decodeOpener(opener, as: [String].self, route: route)
             try apple_app_run(args)

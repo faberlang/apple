@@ -150,3 +150,33 @@ fn probe_url_unsubscribe_inbound(string name) → bool {
 answer 'probe:url_unsubscribe_inbound' (string name) → bool {
     return probe_url_unsubscribe_inbound(name)
 }
+
+@ public
+fn probe_net_subscribe(string name, string callback_route) → bool {
+    return apple.net_subscribe(name, callback_route)
+}
+
+answer 'probe:net_subscribe' (list<string> args) → bool {
+    if args.length() ≺ 2 {
+        return false
+    }
+    return probe_net_subscribe(args[0], args[1])
+}
+
+@ public
+fn probe_net_unsubscribe(string name) → bool {
+    return apple.net_unsubscribe(name)
+}
+
+answer 'probe:net_unsubscribe' (string name) → bool {
+    return probe_net_unsubscribe(name)
+}
+
+@ public
+fn probe_net_current() → string {
+    return apple.net_current()
+}
+
+answer 'probe:net_current' () → string {
+    return probe_net_current()
+}
