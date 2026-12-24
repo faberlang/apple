@@ -65,6 +65,14 @@ open class FaberAppleHost: @unchecked Sendable {
         FaberAppleOS.powerSource()
     }
 
+    open func apple_macos_power_mode() throws -> String {
+        FaberAppleOS.powerMode()
+    }
+
+    open func apple_os_thermal_state() throws -> String {
+        FaberAppleOS.thermalState()
+    }
+
     open func apple_os_log(_ message: String) throws {
         FaberAppleOS.log(message, subsystem: logSubsystem, category: logCategory)
     }
@@ -940,6 +948,10 @@ open class FaberAppleHost: @unchecked Sendable {
             return try apple_os_now_ms()
         case "apple:macos/power/source":
             return try apple_macos_power_source()
+        case "apple:macos/power/mode":
+            return try apple_macos_power_mode()
+        case "apple:os/thermal_state":
+            return try apple_os_thermal_state()
         case "apple:os/log":
             let msg: String = try FaberSermo.decodeOpener(opener, as: String.self, route: route)
             try apple_os_log(msg)

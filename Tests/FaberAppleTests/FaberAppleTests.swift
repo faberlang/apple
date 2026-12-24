@@ -922,6 +922,19 @@ final class FaberAppleTests: XCTestCase {
         XCTAssertTrue(validPower.contains(power), "unexpected power source: \(power)")
     }
 
+    func testPowerModeAndThermalStateRoutes() throws {
+        let host = FaberAppleHost(defaultsSuiteName: suiteName)
+        host.install()
+        let modes: Set<String> = ["low", "automatic", "high", "unknown"]
+        let states: Set<String> = ["nominal", "fair", "serious", "critical", "unknown"]
+        for prefix in ["apple:", "@faberlang/apple:"] {
+            let mode = try FaberSermo.open(prefix + "macos/power/mode").readText()
+            let state = try FaberSermo.open(prefix + "os/thermal_state").readText()
+            XCTAssertTrue(modes.contains(mode), "unexpected power mode: \(mode)")
+            XCTAssertTrue(states.contains(state), "unexpected thermal state: \(state)")
+        }
+    }
+
     func testKeychainQueryValidationAndRoundTrip() throws {
         let host = FaberAppleHost(defaultsSuiteName: suiteName)
         host.install()
