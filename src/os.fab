@@ -12,6 +12,8 @@ answer 'apple:os/log' (string message) external → void
 answer 'apple:os/platform' () external → string
 answer 'apple:os/device_model' () external → string
 answer 'apple:macos/power/source' () external → string
+answer 'apple:macos/power/mode' () external → string
+answer 'apple:os/thermal_state' () external → string
 
 @ public
 fn home_dir() → string {
@@ -51,4 +53,22 @@ fn device_model() → string {
 @ public
 fn power_source() → string {
     return call 'apple:macos/power/source' ⊥ "unknown"
+}
+
+@ public
+fn power_mode() → string {
+    return call 'apple:macos/power/mode' ⊥ "unknown"
+}
+
+@ public
+fn thermal_state() → string {
+    return call 'apple:os/thermal_state' ⊥ "unknown"
+}
+
++++ faber test
+describe "os routes without host" {
+    test "power mode and thermal state fall back to unknown" {
+        assert power_mode() ≡ "unknown"
+        assert thermal_state() ≡ "unknown"
+    }
 }

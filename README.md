@@ -6,7 +6,7 @@ Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`)
 
 - **`FaberRuntime`** (SwiftPM library): The Swift runtime required by Faber-generated Swift code (`FaberSermo`, `FaberRuntimeError`, `FaberConsole`, `FaberClock`, `FaberTensor`, `FaberMatrix`, `FaberRegex`, `Magnus`, `FaberLaneLaunch`).
 - **`FaberApple`** (SwiftPM library): Swift 6 concurrency-safe Apple host helpers and `FaberAppleHost`, implementing standard `@faberlang/apple:*` routes across Apple platforms:
-  - `apple:os/*` & `apple:macos/power/*`: `home_dir`, `env`, `now_secs`, `now_ms`, `log`, `platform`, `device_model`, `power/source`
+  - `apple:os/*` & `apple:macos/power/*`: `home_dir`, `env`, `now_secs`, `now_ms`, `log`, `platform`, `device_model`, `thermal_state`, `power/source`, `power/mode`
   - `apple:fs/*`: `read_text`, `read_text_checked`, `write_text`, `exists`, `documents_dir`, `caches_dir`, `app_support_dir`, `list_dir`, `is_dir`, `mkdir_all`, `remove`
   - `apple:defaults/*`: `get_string`, `set_string`, `get_bool`, `set_bool`, `get_int`, `set_int`, `remove`
   - `apple:keychain/*`: encrypted `Security.framework` secret storage (`get_checked`, `exists_checked`, `set`, `delete`; legacy blocking `get`, `exists`)
