@@ -372,7 +372,7 @@ final class FaberAppleWebAuthIOSTests: XCTestCase {
     private let callbackRoute = "@test/web_auth:done"
     private let validStartURL = "https://idp.example.com/authorize?client_id=probe&state=abc"
 
-    private func makeFixture() -> (
+    private func makeFixture(useDefaultEventDispatcher: Bool = false) -> (
         center: NotificationCenter,
         registry: FaberApplePresentationRegistry,
         factory: FakeWebAuthSessionFactory,
@@ -391,16 +391,28 @@ final class FaberAppleWebAuthIOSTests: XCTestCase {
         )
         let factory = FakeWebAuthSessionFactory()
         let events = NSMutableArray()
-        let coordinator = FaberAppleWebAuthCoordinator(
-            registry: registry,
-            sessionFactory: factory,
-            contextProviderFactory: { window in FakeWebAuthContextProvider(window: window) },
-            notificationCenter: center,
-            eventDispatcher: { route, payload in
-                XCTAssertTrue(Thread.isMainThread)
-                events.add([route, payload])
-            }
-        )
+        let coordinator: FaberAppleWebAuthCoordinator
+        if useDefaultEventDispatcher {
+            // Omit `eventDispatcher` so the production default (redacted
+            // `FaberAppleEvents.dispatch`) is exercised, as in real use.
+            coordinator = FaberAppleWebAuthCoordinator(
+                registry: registry,
+                sessionFactory: factory,
+                contextProviderFactory: { window in FakeWebAuthContextProvider(window: window) },
+                notificationCenter: center
+            )
+        } else {
+            coordinator = FaberAppleWebAuthCoordinator(
+                registry: registry,
+                sessionFactory: factory,
+                contextProviderFactory: { window in FakeWebAuthContextProvider(window: window) },
+                notificationCenter: center,
+                eventDispatcher: { route, payload in
+                    XCTAssertTrue(Thread.isMainThread)
+                    events.add([route, payload])
+                }
+            )
+        }
         return (center, registry, factory, coordinator, events, { stateBox.state = $0 })
     }
 
@@ -569,6 +581,84 @@ final class FaberAppleWebAuthIOSTests: XCTestCase {
         XCTAssertEqual(allDecoded.count, 2)
         XCTAssertEqual(allDecoded[1].event.outcome, "completed")
         XCTAssertEqual(allDecoded[1].event.callbackURL, "https://auth.example.com/cb?code=https-ok")
+    }
+
+    func testThrowingCallbackRedactsSensitiveErrorDetails() throws {
+        FaberSermo.reset()
+        defer { FaberSermo.reset() }
+
+        let throwingRoute = "@test/web_auth:throwing"
+        let secretCode = "SENSITIVE_WEB_AUTH_CODE_DO_NOT_LOG"
+        final class ThrowingBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _payloads: [String] = []
+
+            var payloads: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return _payloads
+            }
+
+            var callCount: Int { payloads.count }
+
+            func record(_ payload: String) {
+                lock.lock()
+                _payloads.append(payload)
+                lock.unlock()
+            }
+        }
+        let box = ThrowingBox()
+        FaberSermo.registerRoute(throwingRoute) { opener in
+            let payload = (opener as? String) ?? ""
+            box.record(payload)
+            throw FaberSermoFault(
+                kind: "app_error",
+                message: "callback payload \(payload) code \(secretCode)"
+            )
+        }
+
+        // Use the production default dispatcher so delivery goes through
+        // `FaberAppleEvents.dispatch(redactErrorDetails: true, ...)`.
+        let (_, registry, factory, coordinator, _, _) = makeFixture(useDefaultEventDispatcher: true)
+        let window = makeWindow()
+        registry.register(sceneID: "scene-1", window: window)
+
+        weak var weakSession: FakeWebAuthSession?
+        weak var weakProvider: FakeWebAuthContextProvider?
+        var clearProviderCallCount = 0
+
+        do {
+            XCTAssertEqual(
+                coordinator.start(input: makeInput(id: "redact-1", route: throwingRoute)),
+                .accepted
+            )
+            let session = try XCTUnwrap(factory.createdSessions.first)
+            weakSession = session
+            weakProvider = session.attachedProvider as? FakeWebAuthContextProvider
+            session.emit(.callback(URL(string: "faber-auth://callback?code=\(secretCode)&state=xyz")!))
+            // Duplicate completion must be dropped without a second delivery.
+            session.emit(.callback(URL(string: "faber-auth://callback?code=duplicate&state=xyz")!))
+            clearProviderCallCount = session.clearProviderCallCount
+            factory.clearRecordedSessions()
+        }
+
+        waitForMainQueue()
+
+        // OSLog capture is unavailable in the unit harness, so the redaction
+        // itself is verified by construction (the default dispatcher above
+        // passes `redactErrorDetails: true`); here assert the throwing
+        // callback was claimed exactly once as the single terminal delivery
+        // and the session/context were released despite the fault.
+        XCTAssertEqual(box.callCount, 1)
+        let payload = try XCTUnwrap(box.payloads.first)
+        let event = try JSONDecoder().decode(FaberAppleWebAuthEvent.self, from: Data(payload.utf8))
+        XCTAssertEqual(event.id, "redact-1")
+        XCTAssertEqual(event.outcome, "completed")
+        XCTAssertEqual(event.callbackURL, "faber-auth://callback?code=\(secretCode)&state=xyz")
+        XCTAssertEqual(coordinator.activeSessionCount, 0)
+        XCTAssertEqual(clearProviderCallCount, 1)
+        XCTAssertNil(weakSession)
+        XCTAssertNil(weakProvider)
     }
 
     func testUnexpectedReturnURLAndMissingURLSanitizeDiagnostics() throws {

@@ -659,7 +659,12 @@ final class FaberAppleWebAuthCoordinator {
         contextProviderFactory: ContextProviderFactory? = nil,
         notificationCenter: NotificationCenter = .default,
         eventDispatcher: @escaping EventDispatcher = { route, payload in
-            FaberAppleEvents.dispatch(route: route, payload: payload)
+            FaberAppleEvents.dispatch(
+                route: route,
+                payload: payload,
+                logCategory: "web_auth",
+                redactErrorDetails: true
+            )
         }
     ) {
         self.registry = registry ?? .shared
