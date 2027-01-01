@@ -48,6 +48,31 @@ public enum FaberAppleOS {
         #endif
     }
 
+    /// Current macOS power mode, or unknown when it cannot be distinguished.
+    public static func powerMode() -> String {
+        #if os(macOS)
+        // This API identifies low power mode but does not distinguish automatic from high.
+        return ProcessInfo.processInfo.isLowPowerModeEnabled ? "low" : "unknown"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    /// Current thermal state, or unknown on unsupported platforms.
+    public static func thermalState() -> String {
+        #if canImport(Darwin)
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+        #else
+        return "unknown"
+        #endif
+    }
+
     /// Emit a diagnostic message through Apple's unified logging system.
     public static func log(_ message: String, subsystem: String = "org.faberlang.apple", category: String = "faber") {
         #if canImport(OSLog)
