@@ -185,7 +185,7 @@ private func runAllChecks() throws {
             FaberAppleApp.resetLifecycle()
             FaberAppleEvents.removeAllUIInvalidationObservers()
             faberInstallRoutes()
-            installFaberHost(host)
+            installHelloIOSHost(host)
             FaberAppleEvents.addUIInvalidationObserver { topic in
                 invalidations.record(topic)
             }
@@ -535,7 +535,7 @@ private func runAllChecks() throws {
         let bootstrap = HelloIOSProcessBootstrap {
             installCalls += 1
             faberInstallRoutes()
-            installFaberHost(host)
+            installHelloIOSHost(host)
         }
 
         let store = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
@@ -675,7 +675,7 @@ private func runAllChecks() throws {
         let bootstrap = HelloIOSProcessBootstrap {
             installCalls += 1
             faberInstallRoutes()
-            installFaberHost(host)
+            installHelloIOSHost(host)
         }
 
         let store = HelloIOSStore(bootstrap: bootstrap, heartbeatIntervalMs: 50)
@@ -711,7 +711,7 @@ private func runAllChecks() throws {
 
         let bootstrap = HelloIOSProcessBootstrap {
             faberInstallRoutes()
-            installFaberHost(host)
+            installHelloIOSHost(host)
         }
 
         // Case A: initial inactive via shared lifecycle contract does not start timer.

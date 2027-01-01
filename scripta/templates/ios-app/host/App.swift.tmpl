@@ -1,4 +1,5 @@
 import SwiftUI
+import FaberApple
 
 private extension ScenePhase {
     var faberPhaseToken: String {
@@ -27,6 +28,7 @@ struct {{SWIFT_NAME}}App: App {
     var body: some Scene {
         WindowGroup {
             ContentView(store: store)
+                .faberAppleScene()
         }
         .onChange(of: scenePhase, initial: true) { _, newPhase in
             store.handleScenePhase(newPhase.faberPhaseToken)

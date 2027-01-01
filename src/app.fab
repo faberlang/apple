@@ -38,7 +38,7 @@ fn quit() → void {
 }
 
 @ public
-fn start_timer(string name, int interval_ms, bool repeats, string callback_route) → void {
+fn start_timer(string name, signed interval_ms, bool repeats, string callback_route) → void {
     let string rep ← when repeats then "true" else "false"
     call 'apple:app/start_timer' ([name, "§"(interval_ms), rep, callback_route]) ⊥ pass
 }

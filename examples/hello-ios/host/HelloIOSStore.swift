@@ -7,6 +7,29 @@ import FaberRuntime
 /// every `apple_*` route required by `examples/hello-ios` is implemented here.
 extension FaberAppleHost: FaberHost {}
 
+/// Swift emission in 1.45 projects untyped route faults to kind and path. Preserve
+/// the example's user-facing storage and timer diagnostics as typed error values.
+func installHelloIOSHost(_ host: any FaberHost) {
+    installFaberHost(host)
+    guard let dispatch = FaberSermo.hostDispatch else {
+        preconditionFailure("Generated host did not install its dispatch hook")
+    }
+    FaberSermo.installHost { route, opener in
+        do {
+            return try dispatch(route, opener)
+        } catch let fault as FaberSermoFault {
+            switch route {
+            case "@faberlang/apple:fs/app_support_dir", "@faberlang/apple:fs/read_text_checked",
+                 "@faberlang/apple:fs/write_text", "@faberlang/apple:app/start_timer",
+                 "@faberlang/apple:app/stop_timer":
+                throw FaberRuntimeError.value(FaberValor.textus(fault.message))
+            default:
+                throw fault
+            }
+        }
+    }
+}
+
 /// Installs generated Faber routes and the Apple host dispatch hook strictly once per process.
 ///
 /// Production code never resets `FaberSermo` or clears unrelated UI invalidation observers.
@@ -22,9 +45,9 @@ final class HelloIOSProcessBootstrap {
         installer: @escaping () -> Void = {
             faberInstallRoutes()
             #if DEBUG && targetEnvironment(simulator)
-            installFaberHost(HelloIOSSmokeBridge.shared.makeHost())
+            installHelloIOSHost(HelloIOSSmokeBridge.shared.makeHost())
             #else
-            installFaberHost(FaberAppleHost(logSubsystem: APP_STORAGE_DIR))
+            installHelloIOSHost(FaberAppleHost(logSubsystem: APP_STORAGE_DIR))
             #endif
         }
     ) {

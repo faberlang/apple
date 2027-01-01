@@ -2,6 +2,8 @@
 
 Swift runtime (`FaberRuntime`), cross-Apple platform host library (`FaberApple`), and Faber route contracts (`apple:*`) for building native **macOS 15+**, **iOS 18+**, **tvOS 18+**, **watchOS 11+**, and **visionOS 2+** applications with Faber and Swift 6.
 
+**Starting an iOS project?** [Generate the SwiftUI shell](#starting-an-ios-app) with Faber 1.45.0. The generated project includes a tested Faber core, a SwiftUI store, a Simulator launcher and local archive tooling.
+
 ## What's Inside
 
 - **`FaberRuntime`** (SwiftPM library): The Swift runtime required by Faber-generated Swift code (`FaberSermo`, `FaberRuntimeError`, `FaberConsole`, `FaberClock`, `FaberTensor`, `FaberMatrix`, `FaberRegex`, `Magnus`, `FaberLaneLaunch`).
@@ -570,19 +572,23 @@ In Xcode, add `https://github.com/faberlang/apple.git` via **File → Add Packag
    }
    ```
 
-## Scaffolding a Minimal iOS App
+## Starting an iOS app
 
-To generate a standalone minimal Swift 6 / iOS 18+ XcodeGen app (carrying forward the one-time process bootstrap, app-local `@MainActor @Observable` store, shared lifecycle callbacks, removable UI invalidation token, co-located Faber tests, and unsigned build loop—without `hello-ios` note-storage or optional capabilities):
+Use Xcode with an iOS 18+ Simulator, XcodeGen and Python 3.11+. On Apple Silicon, the bootstrap command verifies the pinned Faber 1.45.0 compiler and its bundled Swift emitter. Choose one dependency form below. For a repeatable build, pin a revision containing the shell APIs.
 
 ```bash
-# Remote SwiftPM dependency (branch, revision, or semver via --apple-from)
+./scripta/bootstrap-toolchain --verify-example
+export FABER="$PWD/.faber-tools/bin/aarch64-apple-darwin/faber"
+SIM_ID="$(./scripta/select-ios-simulator)"
+
+# Remote SwiftPM dependency from a published checkout of main
 ./scripta/scaffold-ios-app \
   --out "/tmp/My App" \
   --name "My App" \
   --route-namespace @example/my-app \
   --bundle-id com.example.my-app \
   --apple-url https://github.com/faberlang/apple.git \
-  --apple-branch main
+  --apple-revision "$(git rev-parse HEAD)"
 
 # Or a relative local checkout path (resolved relative to host/; absolute paths are rejected)
 ./scripta/scaffold-ios-app \
@@ -595,15 +601,27 @@ To generate a standalone minimal Swift 6 / iOS 18+ XcodeGen app (carrying forwar
 
 Generated projects contain a single `host/project.yml` resolving both `FaberRuntime` and `FaberApple` by dependency, with no checked-in generated Swift, no absolute checkout paths, and no signing defaults. The generator refuses to overwrite non-empty directories, files, or symlinks and produces deterministic output across destinations (including paths with spaces).
 
-Run the generated app's fast loop and unsigned Simulator build:
+From the generated project, run the fast loop and rehearse the Release archive. Use `cd ../my-app` for the local dependency example.
 
 ```bash
 cd "/tmp/My App"
-faber check --package . && faber test --forbid-only .
-./scripta/build --target simulator
+"$FABER" test --forbid-only .
+./scripta/run "$SIM_ID"
+./scripta/archive --output ./build/Rehearsal.xcarchive --version 1.0.0 --build 1
 ```
 
-Defaults remain strictly unsigned with no team, provisioning, or device access. For explicit opt-in physical-device signing, `-allowProvisioningUpdates`, and `xcrun devicectl` install/launch workflows (TestFlight and distribution automation are out of scope), see [docs/ios-device-deployment.md](docs/ios-device-deployment.md).
+### Where to implement a feature
+
+1. Put state transitions and their tests in `src/main.fab`. Add host contracts to `src/apple.fab` as needed. Keep route names and payloads aligned with this library's `src/`.
+2. Expose one projection and one intent per interaction in the generated `Store.swift` file. `FaberAppleBootstrap` installs the generated routes and host once. `FaberAppleSession` owns observer registration, subscription retry and teardown. Use distinct subscription names for independent sessions.
+3. Replace the sample `ContentView` in the generated `App.swift` file with native SwiftUI views. Keep the app-level phase observer and `.faberAppleScene()` on the root. The modifier forwards URLs and user activities and registers the attached window for presentation. Read `@Environment(\.faberAppleSceneID)` in a child view and wait for a non-nil ID before requesting a share sheet or web authentication.
+4. Edit `host/project.yml` for capabilities and usage descriptions. The build regenerates the Xcode project and Swift bindings. Run the Simulator loop again after each change.
+
+### Release handoff
+
+The default archive is unsigned. The generated README covers icon setup, signing with existing profiles via `--team`, and the app-specific review checklist. The archive command never provisions devices or uploads a build. See [device deployment](docs/ios-device-deployment.md) for physical-device verification.
+
+The Swift package includes [its own privacy manifest](Sources/FaberApple/PrivacyInfo.xcprivacy) for the defaults wrapper and elapsed-time checks used to deduplicate inbound URLs. Review [Apple's required reasons](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) separately for code and SDKs you add.
 
 **Optional runtime Metal shaders:** The generated `host/project.yml` excludes `*.metal`, `**/*.metal`, `Shaders`, and `Shaders/**` from default compilation so builds require no Metal compiler toolchain. To bundle runtime-compiled `.metal` sources later, attach a non-`Resources` folder reference (such as `Shaders/` or `AppAssets/`) with `type: folder` and `buildPhase: resources`—never name a top-level iOS `.app` folder reference `Resources/`.
 
@@ -647,7 +665,7 @@ faber test --forbid-only examples/hello-ios
 # Local convenience mode (skips unavailable SDKs or faber CLI)
 ./scripta/check
 
-# Strict mode with the isolated pinned toolchain pair (no skips allowed)
+# Strict mode with the isolated pinned toolchain (no skips allowed)
 ./scripta/bootstrap-toolchain --exec -- ./scripta/check --strict
 
 # Strict mode with an explicit faber binary override
@@ -718,11 +736,11 @@ xcodebuild test \
 
 See [examples/hello-ios/README.md](examples/hello-ios/README.md) for details on each smoke phase, negative controls, and artifact paths.
 
-**Apple CI (`.github/workflows/ci.yml`):** On every push and pull request to `main`, the `macos-15` runner provisions the pinned toolchain pair (cached by `scripta/toolchain.lock.json`) and `xcodegen`, prints runner/Xcode/Swift/Python/runtime versions, runs `scripta/tests`, runs `./scripta/check --strict`, selects an iOS 18+ Simulator via `./scripta/select-ios-simulator`, runs `FaberApple-Package` tests with `-resultBundlePath`, builds the unsigned generic iPhoneOS `hello-ios` app, runs the full `hello-ios` Simulator smoke round trip, and runs `./scripta/verify-external-ios-app` against an isolated candidate snapshot clone outside the checkout (including a Faber-only edit and rebuild with zero manual project changes). On any failure, CI captures diagnostic logs, the `.xcresult` bundle, Simulator runtime/device listings, generated specs/reports, and screenshots as a workflow artifact (`retention-days: 5`).
+**Apple CI (`.github/workflows/ci.yml`):** On every push and pull request to `main`, the `macos-15` runner provisions the pinned toolchain (cached by `scripta/toolchain.lock.json`) and `xcodegen`, prints runner/Xcode/Swift/Python/runtime versions, runs `scripta/tests`, runs `./scripta/check --strict`, selects an iOS 18+ Simulator via `./scripta/select-ios-simulator`, runs `FaberApple-Package` tests with `-resultBundlePath`, builds the unsigned generic iPhoneOS `hello-ios` app, runs the full `hello-ios` Simulator smoke round trip, and runs `./scripta/verify-external-ios-app` against an isolated candidate snapshot clone outside the checkout (including a Faber-only edit and rebuild with zero manual project changes). On any failure, CI captures diagnostic logs, the `.xcresult` bundle, Simulator runtime/device listings, generated specs/reports, and screenshots as a workflow artifact (`retention-days: 5`).
 
 ### Pinned Toolchain Bootstrap
 
-`scripta/toolchain.lock.json` pins exact published release archives, SHA-256 digests, and HIR schema version from [`faberlang/releases`](https://github.com/faberlang/releases). `scripta/bootstrap-toolchain` downloads (or reuses cached) archives, verifies SHA-256 digests before extraction and on extracted binaries, isolates plugin discovery from your local `~/.faber` and rolling channels, and checks the `faber` + `faber-emit-swift` pair compatibility:
+`scripta/toolchain.lock.json` pins the [Faber 1.45.0 release](https://github.com/faberlang/releases/releases/tag/faber-v1.45.0), its archive and binary digests, and HIR schema 173. Bootstrap verifies both SHA-256 digests, isolates the compiler from your local `~/.faber` and rolling channels, and checks that Swift package emission resolves to `in-process://faber-emit-swift`.
 
 ```bash
 # Bootstrap the pinned toolchain and verify examples/hello-apple end-to-end
@@ -739,11 +757,9 @@ See [examples/hello-ios/README.md](examples/hello-ios/README.md) for details on 
 - **Refreshing pins:** Inspect the candidate release assets and `.identity.json` receipts in `faberlang/releases`:
   ```bash
   gh release view faber-v<ver> -R faberlang/releases --json assets
-  gh release view faber-emit-swift-v<ver> -R faberlang/releases --json assets
   curl -fsSL https://github.com/faberlang/releases/releases/download/faber-v<ver>/faber-v<ver>-aarch64-apple-darwin.identity.json
-  curl -fsSL https://github.com/faberlang/releases/releases/download/faber-emit-swift-v<ver>/faber-emit-swift-v<ver>-aarch64-apple-darwin.identity.json
   ```
-  Update `version`, `tag`, `commit`, `asset`, `url`, `sha256`, `binarySha256`, `identityAsset`, `identitySha256`, and `schema.hir` / `hirSchema` / `protocolVersion` in `scripta/toolchain.lock.json`, then verify from a fresh `--tools-dir` with `./scripta/bootstrap-toolchain --tools-dir <fresh-dir> --verify-example`.
+  Update `version`, `tag`, `commit`, `asset`, `url`, `sha256`, `binarySha256`, `identityAsset`, `identitySha256`, and `schema.hir` (from `faber targets --json`) in `scripta/toolchain.lock.json`, then verify from a fresh `--tools-dir` with `./scripta/bootstrap-toolchain --tools-dir <fresh-dir> --verify-example`.
 
 ## License
 

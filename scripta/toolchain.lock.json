@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "releaseRepo": "faberlang/releases",
   "schema": {
-    "hir": 167
+    "hir": 173
   },
   "targets": {
     "aarch64-apple-darwin": {
@@ -10,33 +10,16 @@
       "arch": "arm64",
       "faber": {
         "component": "faber",
-        "version": "1.40.0",
-        "tag": "faber-v1.40.0",
-        "commit": "4cb7eb6e9ba18b5f61805965a3b2050f90e0abc1",
-        "asset": "faber-v1.40.0-aarch64-apple-darwin.tar.gz",
-        "url": "https://github.com/faberlang/releases/releases/download/faber-v1.40.0/faber-v1.40.0-aarch64-apple-darwin.tar.gz",
-        "sha256": "ec1b746097d865c06c92c6544971a1cc47e2e8bccc8c31a123720df1396ae685",
+        "version": "1.45.0",
+        "tag": "faber-v1.45.0",
+        "commit": "3e22cec7ec928e46f7bdbe66c870a80db646d45e",
+        "asset": "faber-v1.45.0-aarch64-apple-darwin.tar.gz",
+        "url": "https://github.com/faberlang/releases/releases/download/faber-v1.45.0/faber-v1.45.0-aarch64-apple-darwin.tar.gz",
+        "sha256": "a1dab281301d99aff802f64ac00432e27a64db3d2d3bbd67923e3c4e4d3d551b",
         "binary": "bin/faber",
-        "binarySha256": "dca84f59ce71112f9c260591ff1be42ec7a0b33170d1fef406fcc3eddd5ee5bf",
-        "identityAsset": "faber-v1.40.0-aarch64-apple-darwin.identity.json",
-        "identitySha256": "b10c30ce25b286ee72e203418caf30580a15b20b3d881d954ed41a397eb331a4"
-      },
-      "swiftEmitter": {
-        "component": "faber-emit-swift",
-        "package": "@faberlang/faber-emit-swift",
-        "version": "1.38.1",
-        "tag": "faber-emit-swift-v1.38.1",
-        "commit": "7ccdfe1aa91897803ca3f140f23545dfe94cefb5",
-        "asset": "faber-emit-swift-v1.38.1-aarch64-apple-darwin.tar.gz",
-        "url": "https://github.com/faberlang/releases/releases/download/faber-emit-swift-v1.38.1/faber-emit-swift-v1.38.1-aarch64-apple-darwin.tar.gz",
-        "sha256": "85aed894ffd382523fca6a2f682f74abf35c56201484cc612f910f25210961cc",
-        "binary": "bin/faber-emit-swift",
-        "binarySha256": "86437d9d1f1c26dae8cb8149f7a743407265bcb1bd63d4b582436504eabf70c3",
-        "protocolVersion": 1,
-        "hirSchema": 167,
-        "faberRange": ">=1.38.0, <2.0.0",
-        "identityAsset": "faber-emit-swift-v1.38.1-aarch64-apple-darwin.identity.json",
-        "identitySha256": "072aacdf2fd01c2bf8cfe8167a1f835cb7b070fb54910c0771c8b6799980915d"
+        "binarySha256": "6b8481dc4cd5cd5757df96279833bea7047c9960bf896fb798eb73251cfa969e",
+        "identityAsset": "faber-v1.45.0-aarch64-apple-darwin.identity.json",
+        "identitySha256": "afaf539342abc71d4aa786aaca2fdd64cfa1aab4aa8af0eb10ede59c6e497052"
       }
     }
   }

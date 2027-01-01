@@ -6,8 +6,8 @@ locale = "en"
 
 answer 'apple:os/home_dir' () external → string
 answer 'apple:os/env' (string key) external → string
-answer 'apple:os/now_secs' () external → int
-answer 'apple:os/now_ms' () external → int
+answer 'apple:os/now_secs' () external → signed
+answer 'apple:os/now_ms' () external → signed
 answer 'apple:os/log' (string message) external → void
 answer 'apple:os/platform' () external → string
 answer 'apple:os/device_model' () external → string
@@ -24,12 +24,12 @@ fn env(string key) → string {
 }
 
 @ public
-fn now_secs() → int {
+fn now_secs() → signed {
     return call 'apple:os/now_secs' ⊥ 0
 }
 
 @ public
-fn now_ms() → int {
+fn now_ms() → signed {
     return call 'apple:os/now_ms' ⊥ 0
 }
 

@@ -15,7 +15,7 @@ locale = "en"
 import from "./models"
 
 const string FORMAT_VERSION = "v1"
-const int MAX_ID_SAFE_STEP = 922337203685477580
+const signed MAX_ID_SAFE_STEP = 922337203685477580
 
 class FieldDecode {
     let bool ok
@@ -25,15 +25,16 @@ class FieldDecode {
 
 class IdDecode {
     let bool ok
-    let int value
+    let signed value
     let string error_message
 }
 
 @ public
 fn encode_field(string value) → string {
     mut list<string> parts ← empty
-    for from value let scalar {
-        let string ch ← "§"(scalar)
+    # Split once into strings. The Swift 1.45 emitter binds a direct loop item as Unicode.Scalar.
+    for from value.split("") let ch {
+        if ch ≡ "" then continue
         if ch ≡ "\\" {
             parts.append("\\\\")
         }
@@ -72,8 +73,8 @@ fn decode_escape(string esc) → FieldDecode {
 fn decode_field(string raw) → FieldDecode {
     mut list<string> parts ← empty
     mut bool escaping ← false
-    for from raw let scalar {
-        let string ch ← "§"(scalar)
+    for from raw.split("") let ch {
+        if ch ≡ "" then continue
         if ch ≡ "\r" or ch ≡ "\n" or ch ≡ "\t" {
             return FieldDecode { ok ← false, value ← "", error_message ← "raw control delimiter in field" }
         }
@@ -98,7 +99,7 @@ fn decode_field(string raw) → FieldDecode {
     return FieldDecode { ok ← true, value ← parts.join(""), error_message ← "" }
 }
 
-fn ascii_digit(string ch) → int {
+fn ascii_digit(string ch) → signed {
     if ch ≡ "0" {
         return 0
     }
@@ -136,9 +137,10 @@ fn decode_id(string raw) → IdDecode {
     if raw.length() ≡ 0 {
         return IdDecode { ok ← false, value ← 0, error_message ← "empty note id" }
     }
-    mut int acc ← 0
-    for from raw let scalar {
-        let int d ← ascii_digit("§"(scalar))
+    mut signed acc ← 0
+    for from raw.split("") let ch {
+        if ch ≡ "" then continue
+        let signed d ← ascii_digit(ch)
         if d ≺ 0 {
             return IdDecode { ok ← false, value ← 0, error_message ← "non-digit note id" }
         }
@@ -150,7 +152,7 @@ fn decode_id(string raw) → IdDecode {
     return IdDecode { ok ← true, value ← acc, error_message ← "" }
 }
 
-fn has_id(list<models.Note> notes, int id) → bool {
+fn has_id(list<models.Note> notes, signed id) → bool {
     for from notes let note {
         if note.id ≡ id {
             return true
@@ -159,8 +161,8 @@ fn has_id(list<models.Note> notes, int id) → bool {
     return false
 }
 
-fn compute_next_id(list<models.Note> notes) → int {
-    mut int next_id ← 1
+fn compute_next_id(list<models.Note> notes) → signed {
+    mut signed next_id ← 1
     for from notes let note {
         if note.id ≽ next_id {
             next_id ← note.id + 1
@@ -198,7 +200,7 @@ fn row_failed(string message) → RowDecode {
     return RowDecode { ok ← false, note ← models.Note { id ← 0, title ← "", body ← "" }, error_message ← message }
 }
 
-fn decode_row(string row, list<models.Note> existing, int line_no) → RowDecode {
+fn decode_row(string row, list<models.Note> existing, signed line_no) → RowDecode {
     if row ≡ "" {
         return row_failed("empty row at line §"(line_no))
     }
@@ -226,7 +228,7 @@ fn decode_row(string row, list<models.Note> existing, int line_no) → RowDecode
 
 fn strip_trailing_newline(string raw) → string {
     if raw.ends_with("\n") {
-        let int raw_len ← raw.length()
+        let signed raw_len ← raw.length()
         if raw_len ≻ 0 {
             return raw.slice(0, raw_len - 1) ⊥ ""
         }
@@ -248,7 +250,7 @@ fn decode_document(string raw) → models.DecodeResult {
     }
 
     mut list<models.Note> notes ← empty
-    let int line_count ← lines.length()
+    let signed line_count ← lines.length()
     for range 1 ‥ line_count let row_idx {
         let RowDecode row_res ← decode_row(lines[row_idx], notes, row_idx + 1)
         if ¬ row_res.ok {
@@ -348,13 +350,16 @@ fn add_note(models.StoreState state, string title, string body) → models.Store
     if ¬ models.can_edit(state) {
         return state
     }
-    mut list<models.Note> next_notes ← copy state.notes
+    mut list<models.Note> next_notes ← empty
+    for from state.notes let note {
+        next_notes.append(models.Note { id ← note.id, title ← note.title, body ← note.body })
+    }
     next_notes.append(models.Note { id ← state.next_id, title ← title, body ← body })
     return models.StoreState { load_state ← state.load_state, notes ← next_notes, next_id ← state.next_id + 1, dirty ← true, revision ← state.revision + 1, last_saved_revision ← state.last_saved_revision, load_error ← "", save_error ← "" }
 }
 
 @ public
-fn delete_note(models.StoreState state, int id) → models.StoreState {
+fn delete_note(models.StoreState state, signed id) → models.StoreState {
     if ¬ models.can_edit(state) {
         return state
     }
@@ -386,7 +391,7 @@ fn apply_write_ack(models.StoreState state, models.WriteAck ack) → models.Stor
         return state
     }
     if ack.ok {
-        let int saved_rev ← ack.revision
+        let signed saved_rev ← ack.revision
         let bool still_dirty ← state.revision ≻ saved_rev
         let string next_load_state ← when state.load_state ≡ models.LOAD_SEEDED and ¬ still_dirty then models.LOAD_LOADED else state.load_state
         return models.StoreState { load_state ← next_load_state, notes ← state.notes, next_id ← state.next_id, dirty ← still_dirty, revision ← state.revision, last_saved_revision ← saved_rev, load_error ← "", save_error ← "" }

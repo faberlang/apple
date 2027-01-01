@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ $# != 1 || ! "$1" =~ ^[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$ ]]; then
+    echo 'Usage: ./scripta/run <iOS Simulator UDID>' >&2
+    echo 'List available simulators with xcrun simctl list devices available' >&2
+    exit 2
+fi
+UDID="$1"
+APP="$ROOT/DerivedData/Build/Products/Debug-iphonesimulator/{{SWIFT_NAME}}.app"
+"$ROOT/scripta/build" --target simulator --destination "platform=iOS Simulator,id=$UDID"
+xcrun simctl bootstatus "$UDID" -b
+xcrun simctl install "$UDID" "$APP"
+xcrun simctl launch --terminate-running-process "$UDID" {{BUNDLE_ID_SHELL}}

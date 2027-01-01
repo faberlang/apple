@@ -8,7 +8,7 @@ answer 'apple:defaults/get_string' (string key) external → string
 answer 'apple:defaults/set_string' (list<string> args) external → void
 answer 'apple:defaults/get_bool' (string key) external → bool
 answer 'apple:defaults/set_bool' (list<string> args) external → void
-answer 'apple:defaults/get_int' (string key) external → int
+answer 'apple:defaults/get_int' (string key) external → signed
 answer 'apple:defaults/set_int' (list<string> args) external → void
 answer 'apple:defaults/remove' (string key) external → void
 
@@ -37,12 +37,12 @@ fn set_bool(string key, bool value) → void {
 }
 
 @ public
-fn get_int(string key) → int {
+fn get_int(string key) → signed {
     return call 'apple:defaults/get_int' (key) ⊥ 0
 }
 
 @ public
-fn set_int(string key, int value) → void {
+fn set_int(string key, signed value) → void {
     call 'apple:defaults/set_int' ([key, "§"(value)]) ⊥ pass
 }
 

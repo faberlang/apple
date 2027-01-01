@@ -27,7 +27,7 @@ Swift 6 runtime (`FaberRuntime`), Apple platform host library (`FaberApple`), an
 ## Verification Commands
 
 - **Toolchain & fast Faber loop:**
-  - `./scripta/bootstrap-toolchain` — fetch/verify the pinned `faber` + Swift emitter toolchain pair from `scripta/toolchain.lock.json` into `.faber-tools/` (pass `--exec -- <cmd>` to run inside the isolated toolchain)
+  - `./scripta/bootstrap-toolchain` — fetch/verify the pinned `faber` with its bundled Swift emitter from `scripta/toolchain.lock.json` into `.faber-tools/` (pass `--exec -- <cmd>` to run inside the isolated toolchain)
   - `for f in src/*.fab; do faber check "$f"; done && faber check --package examples/hello-apple && faber check --package examples/hello-ios`
   - `faber test --forbid-only examples/hello-ios`
 - **Local & strict verification (`./scripta/check`):**

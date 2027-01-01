@@ -77,7 +77,7 @@ fn write_text(string path, string content) → CallBool {
 }
 
 @ public
-fn start_timer(string name, int interval_ms, bool repeats, string callback_route) → CallVoid {
+fn start_timer(string name, signed interval_ms, bool repeats, string callback_route) → CallVoid {
     let string rep ← when repeats then "true" else "false"
     do {
         call 'apple:app/start_timer' ([name, "§"(interval_ms), rep, callback_route])

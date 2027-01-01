@@ -7,14 +7,10 @@ private final class URLSchemeFixtureHost: FaberAppleHost, FaberHost, @unchecked 
     private let lock = NSLock()
     private let logURL: URL
 
-    override init(
-        defaultsSuiteName: String? = nil,
-        logSubsystem: String = "org.faberlang.url-scheme-fixture",
-        logCategory: String = "fixture"
-    ) {
+    init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         self.logURL = docs.appendingPathComponent("inbound-events.jsonl")
-        super.init(defaultsSuiteName: defaultsSuiteName, logSubsystem: logSubsystem, logCategory: logCategory)
+        super.init(logSubsystem: "org.faberlang.url-scheme-fixture", logCategory: "fixture")
     }
 
     func url_scheme_fixture_record_event(_ payload: String) throws -> Bool {

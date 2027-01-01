@@ -19,11 +19,22 @@ Minimal Swift 6 and XcodeGen iOS 18+ app powered by Faber and [`faberlang/apple`
 - **`host/{{SWIFT_NAME}}App.swift`**: thin SwiftUI `@main` entry with a single app-level `.onChange(of: scenePhase, initial: true)` observer forwarding real scene phases to `FaberAppleApp.reportLifecyclePhase(_:)`.
 - **`host/project.yml`**: single XcodeGen project spec targeting iOS 18.0 and Swift 6.0 with both `FaberRuntime` and `FaberApple` resolved by SwiftPM dependency and no signing defaults.
 
+## Implement a feature
+
+Use Faber 1.45.0 with its bundled Swift emitter, Xcode, XcodeGen and Python 3.11+. Set `FABER` to the compiler executable if it is outside your PATH.
+
+1. Replace the sample count in `src/main.fab` with app state, transitions and co-located tests. Keep the lifecycle exports and `initial_state()`.
+2. Add projections and intents to `host/{{SWIFT_NAME}}Store.swift`. The shared bootstrap installs the host once. The session owns the invalidation observer and named lifecycle subscription.
+3. Replace `ContentView` in `host/{{SWIFT_NAME}}App.swift` and add SwiftUI screens under `host/`. Keep `.faberAppleScene()` at the root for inbound URLs and presentation. Child views can read `@Environment(\.faberAppleSceneID)` to target the attached scene.
+4. Put project settings and capabilities in `host/project.yml`. Regeneration replaces the Xcode project and `GeneratedFaber.swift`.
+
 ## Fast Faber Loop
 
 ```bash
-faber check --package .
-faber test --forbid-only .
+"${FABER:-faber}" check --package .
+"${FABER:-faber}" test --forbid-only .
+xcrun simctl list devices available
+./scripta/run "<SIMULATOR_UDID>"
 ```
 
 ## Emit & Unsigned Build
@@ -62,6 +73,28 @@ xcodebuild \
   CODE_SIGN_IDENTITY="" \
   build
 ```
+
+## Local Release archive
+
+Rehearse without signing. Each output must be a new path.
+
+```bash
+./scripta/archive --output build/Rehearsal.xcarchive --version 1.0.0 --build 1
+```
+
+For signing, supply an opaque 1024 × 1024 PNG and assign it to the empty [app icon slot](https://developer.apple.com/documentation/xcode/configuring-your-app-icon). Run the insert command once. Use a locally configured team with an existing signing identity and provisioning profile.
+
+```bash
+ICON_SET=host/Assets.xcassets/AppIcon.appiconset
+cp /path/to/icon.png "$ICON_SET/AppIcon.png"
+plutil -insert images.0.filename -string AppIcon.png "$ICON_SET/Contents.json"
+./scripta/archive --team "$APPLE_TEAM_ID" --output build/Signed.xcarchive --version 1.0.0 --build 1
+open build/Signed.xcarchive
+```
+
+Both modes check and test the Faber package, emit fresh Swift, regenerate the project and check the archived bundle identity and versions. Signed mode also checks the icon, signature and team. The script never requests provisioning updates or uploads a build.
+
+Before distribution, test the actual features on a device. Review entitlements, permission strings, privacy declarations for the app and dependencies, export compliance, accessibility and store metadata. Validate the signed archive in Xcode Organizer before choosing a distribution method.
 
 ## Physical Device Deployment (Explicit Opt-In)
 

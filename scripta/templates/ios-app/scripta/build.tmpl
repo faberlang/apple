@@ -15,6 +15,7 @@ CONFIGURATION="Debug"
 CUSTOM_DESTINATION=""
 DERIVED_DATA="$ROOT/DerivedData"
 SKIP_TESTS=0
+PREPARE_ONLY=0
 
 usage() {
     cat <<'EOF'
@@ -34,6 +35,8 @@ Options:
   --bundle-id <id>            Override PRODUCT_BUNDLE_IDENTIFIER
   --derived-data <path>       DerivedData output path (default: ./DerivedData)
   --skip-tests                Skip running `faber test --forbid-only`
+  --prepare-only              Check, test, emit, and generate the Xcode project,
+                              then stop before building
   -h, --help                  Show this help text
 
 Environment:
@@ -85,6 +88,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-tests)
             SKIP_TESTS=1
+            shift
+            ;;
+        --prepare-only)
+            PREPARE_ONLY=1
             shift
             ;;
         -h|--help)
@@ -236,6 +243,11 @@ PY
 
 echo "==> Generating Xcode project from $PROJECT_SPEC"
 xcodegen generate --spec "$PROJECT_SPEC" --project "$HOST_DIR"
+
+if [[ "$PREPARE_ONLY" -eq 1 ]]; then
+    echo "==> Prepared $SCHEME for archiving (no build performed)"
+    exit 0
+fi
 
 build_variant() {
     local label="$1"

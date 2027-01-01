@@ -9,11 +9,11 @@ class GreetingReport {
     let string headline
     let string platform
     let string model
-    let int taps
+    let signed taps
 }
 
 @ public
-fn format_report(string name, string platform, string model, int taps) → GreetingReport {
+fn format_report(string name, string platform, string model, signed taps) → GreetingReport {
     let string headline ← "Salve, §! Running on § (§) — § taps."(name, platform, model, taps)
     return GreetingReport {
         headline ← headline,
