@@ -15,7 +15,7 @@ fn request(
     string url,
     string headers_json,
     string body,
-    int timeout_ms,
+    signed timeout_ms,
     string callback_route
 ) → bool {
     return call 'apple:http/request' ([

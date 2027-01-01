@@ -8,7 +8,7 @@ answer 'apple:macos/hotkey/register' (list<string> args) external → bool
 answer 'apple:macos/hotkey/unregister' (string id) external → bool
 answer 'apple:macos/hotkey/unregister_all' () external → void
 answer 'apple:macos/hotkey/list' () external → string
-answer 'apple:macos/hotkey/modifier_flags' () external → int
+answer 'apple:macos/hotkey/modifier_flags' () external → signed
 
 @ public
 fn register(string id, string shortcut, string callback_route) → bool {
@@ -31,6 +31,6 @@ fn list_json() → string {
 }
 
 @ public
-fn modifier_flags() → int {
+fn modifier_flags() → signed {
     return call 'apple:macos/hotkey/modifier_flags' ⊥ 0
 }

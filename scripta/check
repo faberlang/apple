@@ -140,13 +140,19 @@ avail = re.search(r"\bavailable=(\S+)", swift_line)
 if not avail or avail.group(1) != "yes":
     sys.stderr.write(f"ERROR: Swift emitter is unavailable or incompatible: {swift_line}\n")
     sys.exit(1)
-plugin = re.search(r"\bplugin=(.+)$", swift_line)
+plugin = re.search(r"\bplugin=(\S+)", swift_line)
+package = re.search(r"\bpackage=(\S+)", swift_line)
 if plugin:
-    print(plugin.group(1).strip())
+    print(plugin.group(1))
+if package and package.group(1) != "yes":
+    sys.stderr.write(f"ERROR: Swift emitter does not support packages: {swift_line}\n")
+    sys.exit(1)
 PY
 )"
 
-    if [[ -n "$plugin_path" ]]; then
+    if [[ "$plugin_path" == "in-process://faber-emit-swift" ]]; then
+        echo "==> Selected swift emitter: bundled in-process ($plugin_path)"
+    elif [[ -n "$plugin_path" ]]; then
         echo "==> Selected swift emitter plugin: $plugin_path"
         if [[ ! -f "$plugin_path" || ! -x "$plugin_path" ]]; then
             echo "ERROR: selected swift emitter plugin is not executable: $plugin_path" >&2

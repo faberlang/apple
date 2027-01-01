@@ -42,7 +42,11 @@ TEMPLATE_FILES: List[Tuple[str, str, bool]] = [
     ("host/App.swift.tmpl", "host/{swift_name}App.swift", False),
     ("host/Store.swift.tmpl", "host/{swift_name}Store.swift", False),
     ("host/project.yml.tmpl", "host/project.yml", False),
+    ("host/Assets.json.tmpl", "host/Assets.xcassets/Contents.json", False),
+    ("host/AppIcon.json.tmpl", "host/Assets.xcassets/AppIcon.appiconset/Contents.json", False),
+    ("scripta/archive.tmpl", "scripta/archive", True),
     ("scripta/build.tmpl", "scripta/build", True),
+    ("scripta/run.tmpl", "scripta/run", True),
     ("src/apple.fab.tmpl", "src/apple.fab", False),
     ("src/main.fab.tmpl", "src/main.fab", False),
 ]

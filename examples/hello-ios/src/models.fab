@@ -45,14 +45,14 @@ const string PHASE_UNKNOWN = "unknown"
 
 @ public
 class Note {
-    let int id
+    let signed id
     let string title
     let string body
 }
 
 @ public
 class NoteEdit {
-    let int id
+    let signed id
     let string title
     let string body
 }
@@ -60,13 +60,13 @@ class NoteEdit {
 @ public
 class SaveIntent {
     let bool requested
-    let int revision
+    let signed revision
     let string payload
 }
 
 @ public
 class WriteAck {
-    let int revision
+    let signed revision
     let bool ok
     let string error_message
 }
@@ -82,10 +82,10 @@ class DecodeResult {
 class StoreState {
     let string load_state
     let list<Note> notes
-    let int next_id
+    let signed next_id
     let bool dirty
-    let int revision
-    let int last_saved_revision
+    let signed revision
+    let signed last_saved_revision
     let string load_error
     let string save_error
 }
@@ -94,9 +94,9 @@ class StoreState {
 class LifecycleState {
     let string phase
     let bool timer_running
-    let int timer_generation
+    let signed timer_generation
     let string active_timer_name
-    let int tick_count
+    let signed tick_count
 }
 
 @ public

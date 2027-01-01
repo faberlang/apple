@@ -7,7 +7,7 @@ locale = "en"
 
 answer 'apple:json/has' (list<string> args) external → bool
 answer 'apple:json/get' (list<string> args) external → string
-answer 'apple:json/len' (list<string> args) external → int
+answer 'apple:json/len' (list<string> args) external → signed
 answer 'apple:json/raw' (list<string> args) external → string
 answer 'apple:json/quote' (string text) external → string
 # Ordered parse-once multi-read batch:
@@ -28,7 +28,7 @@ fn get(string json_str, string dot_path) → string {
 }
 
 @ public
-fn len(string json_str, string dot_path) → int {
+fn len(string json_str, string dot_path) → signed {
     return call 'apple:json/len' ([json_str, dot_path]) ⊥ 0
 }
 

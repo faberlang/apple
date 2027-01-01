@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HOST_DIR="$ROOT/host"
+PROJECT_SPEC="$HOST_DIR/project.yml"
+SCHEME={{SWIFT_NAME_SHELL}}
+PRODUCT_NAME={{SWIFT_NAME_SHELL}}
+PROJECT_PATH="$HOST_DIR/${SCHEME}.xcodeproj"
+BUNDLE_ID={{BUNDLE_ID_SHELL}}
+OUTPUT=""
+TEAM=""
+VERSION=""
+BUILD_NUMBER=""
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripta/archive --output <new.xcarchive> [--team <team-id>]
+                        [--version X.Y.Z] [--build N]
+
+Prepare and archive this generated iOS app locally. The default is an unsigned
+rehearsal. Supplying --team opts into automatic signing with existing profiles.
+This command never requests provisioning updates, installs, exports, or uploads.
+
+Options:
+  --output <path>     New .xcarchive destination (required)
+  --team <team-id>    Enable local automatic signing
+  --version X.Y.Z     Override MARKETING_VERSION
+  --build N           Override CURRENT_PROJECT_VERSION
+  -h, --help          Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --output|--team|--version|--build)
+            option="$1"
+            if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: $option requires a value" >&2
+                exit 2
+            fi
+            case "$option" in
+                --output) OUTPUT="$2" ;;
+                --team) TEAM="$2" ;;
+                --version) VERSION="$2" ;;
+                --build) BUILD_NUMBER="$2" ;;
+            esac
+            shift 2
+            ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "ERROR: unknown flag '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [[ -z "$OUTPUT" ]]; then
+    echo "ERROR: --output is required" >&2
+    exit 2
+fi
+if [[ "$OUTPUT" != *.xcarchive ]]; then
+    echo "ERROR: --output must end in .xcarchive" >&2
+    exit 2
+fi
+if [[ -e "$OUTPUT" || -L "$OUTPUT" ]]; then
+    echo "ERROR: archive output already exists; refusing to overwrite" >&2
+    exit 1
+fi
+if [[ -n "$TEAM" ]] && [[ ! "$TEAM" =~ ^[A-Z0-9]{10}$ ]]; then
+    echo "ERROR: invalid --team value" >&2
+    exit 2
+fi
+if [[ -n "$VERSION" ]] && [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "ERROR: --version must have three numeric components" >&2
+    exit 2
+fi
+if [[ -n "$BUILD_NUMBER" ]] && [[ ! "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: --build must be a positive integer" >&2
+    exit 2
+fi
+
+for cmd in xcodegen xcodebuild python3; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: required command '$cmd' not found in PATH" >&2
+        exit 1
+    fi
+done
+if [[ ! -x "$ROOT/scripta/build" ]]; then
+    echo "ERROR: generated build script is missing or not executable" >&2
+    exit 1
+fi
+if [[ ! -f "$PROJECT_SPEC" ]]; then
+    echo "ERROR: XcodeGen spec not found: $PROJECT_SPEC" >&2
+    exit 1
+fi
+
+ICON="$HOST_DIR/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+if [[ -n "$TEAM" && ! -f "$ICON" ]]; then
+    echo "ERROR: signed archives require host/Assets.xcassets/AppIcon.appiconset/AppIcon.png" >&2
+    exit 1
+fi
+if [[ -n "$TEAM" ]]; then
+    if [[ "$(plutil -extract images.0.filename raw -o - "$(dirname "$ICON")/Contents.json" 2>/dev/null)" != AppIcon.png ]]; then
+        echo "ERROR: assign AppIcon.png to the universal slot in the asset catalog (see README)" >&2
+        exit 1
+    fi
+    if ! command -v sips >/dev/null 2>&1; then
+        echo "ERROR: required command 'sips' not found in PATH" >&2
+        exit 1
+    fi
+    icon_info="$(sips -g format -g pixelWidth -g pixelHeight -g hasAlpha "$ICON" 2>/dev/null)" || {
+        echo "ERROR: signed archives require a readable PNG app icon" >&2
+        exit 1
+    }
+    if ! printf '%s\n' "$icon_info" | grep -Eq 'format: png' || \
+       ! printf '%s\n' "$icon_info" | grep -Eq 'pixelWidth: 1024$' || \
+       ! printf '%s\n' "$icon_info" | grep -Eq 'pixelHeight: 1024$' || \
+       ! printf '%s\n' "$icon_info" | grep -Eq 'hasAlpha: no$'; then
+        echo "ERROR: use a 1024x1024 PNG app icon without an alpha channel" >&2
+        exit 1
+    fi
+fi
+
+echo "==> Preparing generated iOS app"
+"$ROOT/scripta/build" --prepare-only --target device --configuration Release
+
+mkdir -p "$(dirname "$OUTPUT")"
+if [[ -e "$OUTPUT" || -L "$OUTPUT" ]]; then
+    echo "ERROR: archive output appeared during preparation; refusing to overwrite" >&2
+    exit 1
+fi
+
+archive_args=(
+    -project "$PROJECT_PATH"
+    -scheme "$SCHEME"
+    -configuration Release
+    -destination generic/platform=iOS
+    -archivePath "$OUTPUT"
+    "PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID"
+)
+if [[ -n "$TEAM" ]]; then
+    archive_args+=("DEVELOPMENT_TEAM=$TEAM" CODE_SIGN_STYLE=Automatic CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES)
+else
+    archive_args+=(CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 'CODE_SIGN_IDENTITY=')
+fi
+if [[ -n "$VERSION" ]]; then archive_args+=("MARKETING_VERSION=$VERSION"); fi
+if [[ -n "$BUILD_NUMBER" ]]; then archive_args+=("CURRENT_PROJECT_VERSION=$BUILD_NUMBER"); fi
+archive_args+=(archive)
+
+echo "==> Archiving $SCHEME ($([[ -n "$TEAM" ]] && echo signed || echo unsigned local rehearsal))"
+if ! xcodebuild -quiet "${archive_args[@]}" 2>&1 | sed "s/${TEAM:-NO_TEAM_SET}/[team]/g"; then
+    echo "ERROR: xcodebuild archive failed" >&2
+    exit 1
+fi
+
+APP_PATH="$OUTPUT/Products/Applications/${PRODUCT_NAME}.app"
+if [[ ! -d "$OUTPUT" || ! -d "$APP_PATH" ]]; then
+    echo "ERROR: xcodebuild did not produce expected archive app bundle" >&2
+    exit 1
+fi
+if ! python3 - "$APP_PATH/Info.plist" "$BUNDLE_ID" "$VERSION" "$BUILD_NUMBER" "${TEAM:+signed}" <<'PY'
+import plistlib, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit("ERROR: archived app is missing Info.plist")
+try:
+    with path.open("rb") as stream:
+        info = plistlib.load(stream)
+except Exception:
+    raise SystemExit("ERROR: archived app Info.plist is malformed")
+expected = {"CFBundleIdentifier": sys.argv[2]}
+if sys.argv[5] and not info.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconName"):
+    raise SystemExit("ERROR: archived app has no primary icon. Assign AppIcon.png in the asset catalog.")
+if sys.argv[3]: expected["CFBundleShortVersionString"] = sys.argv[3]
+if sys.argv[4]: expected["CFBundleVersion"] = sys.argv[4]
+for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+    if not isinstance(info.get(key), str) or not info[key].strip():
+        raise SystemExit(f"ERROR: archived app Info.plist is missing {key}")
+for key, value in expected.items():
+    if info.get(key) != value:
+        raise SystemExit(f"ERROR: archived app Info.plist has unexpected {key}")
+PY
+then
+    exit 1
+fi
+
+if [[ -n "$TEAM" ]]; then
+    if ! codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1; then
+        echo "ERROR: archived app signature verification failed" >&2
+        exit 1
+    fi
+    signature="$(codesign -dv --verbose=4 "$APP_PATH" 2>&1)" || signature=""
+    if ! printf '%s\n' "$signature" | grep -Fqx "TeamIdentifier=$TEAM"; then
+        echo "ERROR: archived app signature team does not match requested team" >&2
+        exit 1
+    fi
+fi
+echo "==> Created validated local archive: $OUTPUT"

@@ -33,7 +33,7 @@ fn ping(string id) → bool {
 }
 
 @ public
-fn close(string id, int code, string reason) → bool {
+fn close(string id, signed code, string reason) → bool {
     return call 'apple:ws/close' ([id, "§"(code), reason]) ⊥ false
 }
 

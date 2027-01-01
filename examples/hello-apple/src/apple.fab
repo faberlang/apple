@@ -6,9 +6,9 @@ locale = "en"
 
 answer 'apple:os/platform' () external → string
 answer 'apple:os/device_model' () external → string
-answer 'apple:os/now_secs' () external → int
+answer 'apple:os/now_secs' () external → signed
 answer 'apple:os/log' (string message) external → void
-answer 'apple:defaults/get_int' (string key) external → int
+answer 'apple:defaults/get_int' (string key) external → signed
 answer 'apple:defaults/set_int' (list<string> args) external → void
 
 @ public
@@ -22,7 +22,7 @@ fn device_model() → string {
 }
 
 @ public
-fn now_secs() → int {
+fn now_secs() → signed {
     return call 'apple:os/now_secs' ⊥ 0
 }
 
@@ -32,11 +32,11 @@ fn log(string message) → void {
 }
 
 @ public
-fn get_int(string key) → int {
+fn get_int(string key) → signed {
     return call 'apple:defaults/get_int' (key) ⊥ 0
 }
 
 @ public
-fn set_int(string key, int value) → void {
+fn set_int(string key, signed value) → void {
     call 'apple:defaults/set_int' ([key, "§"(value)]) ⊥ pass
 }

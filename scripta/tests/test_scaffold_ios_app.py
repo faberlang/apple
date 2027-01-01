@@ -294,11 +294,26 @@ class ScaffoldIOSAppTests(unittest.TestCase):
         self.assertIn("installFaberHost(FaberAppleHost(logSubsystem: APP_BUNDLE_ID))", store_swift)
         self.assertIn("@Observable", store_swift)
         self.assertIn("FaberAppleApp.reportLifecyclePhase", store_swift)
-        self.assertIn("FaberAppleEvents.addUIInvalidationObserver", store_swift)
-        self.assertIn("FaberAppleEvents.removeUIInvalidationObserver", store_swift)
+        self.assertIn("FaberAppleBootstrap", store_swift)
+        self.assertIn("FaberAppleSession(", store_swift)
+        self.assertIn("subscriptionName: LIFECYCLE_SUBSCRIPTION_NAME", store_swift)
+        self.assertIn("subscribe_app_lifecycle()", store_swift)
+        self.assertIn("unsubscribe_app_lifecycle()", store_swift)
+        self.assertIn("try session.prepare", store_swift)
+        self.assertIn("session.teardown()", store_swift)
+        session = (REPO_ROOT / "Sources/FaberApple/FaberAppleSession.swift").read_text()
+        self.assertIn("FaberAppleEvents.addUIInvalidationObserver", session)
+        self.assertIn("FaberAppleEvents.removeUIInvalidationObserver", session)
 
         app_swift = (out_dir / "host" / "PulseMinimalApp.swift").read_text(encoding="utf-8")
         self.assertIn(".onChange(of: scenePhase, initial: true)", app_swift)
+        self.assertIn(".faberAppleScene()", app_swift)
+        self.assertIn("ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon", spec)
+        for name in ("archive", "run"):
+            self.assertTrue(os.access(out_dir / "scripta" / name, os.X_OK))
+        self.assertEqual(subprocess.run(
+            [str(out_dir / "scripta/run"), "booted"], capture_output=True
+        ).returncode, 2)
 
     def test_deterministic_generation_across_distinct_destinations(self) -> None:
         out_1 = self.tmp / "run-one"

@@ -41,7 +41,7 @@ fn list_json() → string {
 }
 
 @ public
-fn set_frame(int pid, int window_index, f64 x, f64 y, f64 width, f64 height) → bool {
+fn set_frame(signed pid, signed window_index, f64 x, f64 y, f64 width, f64 height) → bool {
     return call 'apple:macos/windows/set_frame' ([
         "§"(pid),
         "§"(window_index),
@@ -63,6 +63,6 @@ fn set_focused_frame(f64 x, f64 y, f64 width, f64 height) → bool {
 }
 
 @ public
-fn focus(int pid, int window_index) → bool {
+fn focus(signed pid, signed window_index) → bool {
     return call 'apple:macos/windows/focus' (["§"(pid), "§"(window_index)]) ⊥ false
 }

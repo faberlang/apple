@@ -30,7 +30,8 @@ let package = Package(
         .target(
             name: "FaberApple",
             dependencies: ["FaberRuntime"],
-            path: "Sources/FaberApple"
+            path: "Sources/FaberApple",
+            resources: [.copy("PrivacyInfo.xcprivacy")]
         ),
         .testTarget(
             name: "FaberRuntimeTests",

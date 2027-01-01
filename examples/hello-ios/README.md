@@ -33,7 +33,7 @@ A Faber note-store and lifecycle package (`src/models.fab`, `src/store.fab`, `sr
 
 ## SwiftUI Host Shell & Accessibility Identifiers
 
-- **One-time process bootstrap (`host/HelloIOSStore.swift`):** `HelloIOSProcessBootstrap.shared` installs `faberInstallRoutes()` and `installFaberHost(FaberAppleHost(logSubsystem: APP_STORAGE_DIR))` strictly once per process before callbacks. Production code never calls `FaberSermo.reset()` or `removeAllUIInvalidationObservers()`.
+- **One-time process bootstrap (`host/HelloIOSStore.swift`):** `HelloIOSProcessBootstrap.shared` installs `faberInstallRoutes()` and `installHelloIOSHost(FaberAppleHost(logSubsystem: APP_STORAGE_DIR))` strictly once per process before callbacks. Production code never calls `FaberSermo.reset()` or `removeAllUIInvalidationObservers()`.
 - **Shared `@MainActor @Observable` store (`HelloIOSStore.shared`):** projects `session_snapshot(session:)` directly with no Swift-side storage or timer decisions. Registers a single UI invalidation token via `FaberAppleEvents.addUIInvalidationObserver` and a single shared lifecycle subscription (`hello-ios.lifecycle`) via `subscribe_app_lifecycle()`, removing only its own token and subscription on explicit `teardown()` (or deallocation). When `handleInvalidation(topic: "phase")` runs, it calls `sync_session_lifecycle(session:)` to update lifecycle state and perform background flush under the existing store rules.
 - **Single app-level `scenePhase` observer (`host/HelloIOSApp.swift`):** attaches `.onChange(of: scenePhase, initial: true)` once on `WindowGroup`, forwarding real initial and updated phases to `store.handleScenePhase(_:)`, which forwards them to `FaberAppleApp.reportLifecyclePhase(_:)`.
 

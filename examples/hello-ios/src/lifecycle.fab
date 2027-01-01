@@ -34,7 +34,7 @@ fn enter_active(models.AppState state) → models.PhaseTransition {
     let models.LifecycleState current ← state.lifecycle
     let bool had_timer ← is_timer_live(current)
     let string stop_name ← when had_timer then current.active_timer_name else ""
-    let int next_gen ← current.timer_generation + 1
+    let signed next_gen ← current.timer_generation + 1
     let string next_name ← timer_name_for_generation(next_gen)
     let models.LifecycleState next_lifecycle ← models.LifecycleState { phase ← models.PHASE_ACTIVE, timer_running ← true, timer_generation ← next_gen, active_timer_name ← next_name, tick_count ← current.tick_count }
     let models.LifecycleActions actions ← models.LifecycleActions { start_timer ← true, start_timer_name ← next_name, stop_timer ← had_timer, stop_timer_name ← stop_name, flush_save ← no_save_intent(state.store) }
@@ -53,7 +53,7 @@ fn enter_paused(models.AppState state, string next_phase) → models.PhaseTransi
 }
 
 @ public
-fn timer_name_for_generation(int generation) → string {
+fn timer_name_for_generation(signed generation) → string {
     if generation ≼ 0 {
         return ""
     }

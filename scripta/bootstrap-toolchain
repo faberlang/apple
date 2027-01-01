@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bootstrap and verify a pinned Faber + Swift emitter toolchain pair."""
+"""Bootstrap and verify a pinned Faber toolchain with its bundled Swift emitter."""
 
 from __future__ import annotations
 
@@ -114,9 +114,6 @@ def validate_tool_spec(
     if rel.is_absolute() or ".." in rel.parts or not rel.parts:
         raise BootstrapError(f"lockfile {context}: unsafe binary path {binary!r}")
     require_sha256(spec, "binarySha256", context)
-    if name == "swiftEmitter":
-        require_int(spec, "protocolVersion", context)
-        require_int(spec, "hirSchema", context)
 
 
 def verify_sha256(path: Path, expected: str, label: str) -> str:
@@ -292,7 +289,6 @@ def prepare_isolated_env(
     tools_dir: Path,
     target_triple: str,
     faber_bin: Path,
-    emitter_bin: Path,
     extra_path: Optional[str] = None,
 ) -> Tuple[Dict[str, str], Path, Path]:
     iso_home = tools_dir / "home"
@@ -304,10 +300,11 @@ def prepare_isolated_env(
         shutil.rmtree(iso_bin, ignore_errors=True)
     iso_bin.mkdir(parents=True, exist_ok=True)
 
-    for link_name, target in (("faber", faber_bin), ("faber-emit-swift", emitter_bin)):
-        link_path = iso_bin / link_name
-        link_path.unlink(missing_ok=True)
-        link_path.symlink_to(target.resolve())
+    link_path = iso_bin / "faber"
+    link_path.unlink(missing_ok=True)
+    link_path.symlink_to(faber_bin.resolve())
+    emitter_link = iso_bin / "faber-emit-swift"
+    emitter_link.unlink(missing_ok=True)
 
     path_parts = [str(iso_bin)]
     if extra_path:
@@ -322,7 +319,6 @@ def prepare_isolated_env(
         "XDG_DATA_HOME": str(iso_home / ".local" / "share"),
         "PATH": ":".join(path_parts),
         "FABER": str(iso_bin / "faber"),
-        "FABER_EMIT_SWIFT": str(iso_bin / "faber-emit-swift"),
         "FABER_TOOLS_HOME": str(tools_dir),
     }
     for passthrough in ("TMPDIR", "LANG", "LC_ALL", "TERM", "DEVELOPER_DIR"):
@@ -336,17 +332,12 @@ def prepare_isolated_env(
     return env, iso_home, iso_bin
 
 
-def verify_toolchain_pair(
+def verify_toolchain(
     env: Dict[str, str],
     faber_spec: Dict[str, Any],
-    emitter_spec: Dict[str, Any],
     expected_hir_schema: int,
-    pinned_emitter_bin: Path,
 ) -> Dict[str, Any]:
     faber_exe = env["FABER"]
-    emitter_exe = env["FABER_EMIT_SWIFT"]
-
-    # 1. Verify faber version.
     ver_proc = subprocess.run([faber_exe, "--version"], env=env, capture_output=True, text=True)
     if ver_proc.returncode != 0:
         raise BootstrapError(
@@ -359,77 +350,61 @@ def verify_toolchain_pair(
             f"faber version mismatch: expected {expected_faber_ver!r}, got {reported_faber_ver!r}"
         )
 
-    # 2. Verify Swift emitter capabilities and schema match the lockfile.
-    cap_proc = subprocess.run([emitter_exe, "capabilities"], env=env, capture_output=True, text=True)
-    if cap_proc.returncode != 0:
+    json_proc = subprocess.run(
+        [faber_exe, "targets", "--json"], env=env, capture_output=True, text=True
+    )
+    if json_proc.returncode != 0:
         raise BootstrapError(
-            f"faber-emit-swift capabilities failed ({cap_proc.returncode}): "
-            f"{cap_proc.stderr.strip() or cap_proc.stdout.strip()}"
+            f"faber targets --json failed ({json_proc.returncode}): "
+            f"{json_proc.stderr.strip() or json_proc.stdout.strip()}"
         )
     try:
-        caps = json.loads(cap_proc.stdout)
+        target_report = json.loads(json_proc.stdout)
     except Exception as exc:
-        raise BootstrapError(f"failed to parse faber-emit-swift capabilities JSON: {exc}") from exc
-
-    if caps.get("target") != "swift":
-        raise BootstrapError(f"emitter target mismatch: expected 'swift', got {caps.get('target')!r}")
-    if caps.get("protocol_version") != emitter_spec["protocolVersion"]:
+        raise BootstrapError(f"failed to parse faber targets --json: {exc}") from exc
+    if not isinstance(target_report, dict):
+        raise BootstrapError("faber targets --json must return a JSON object")
+    schema_versions = target_report.get("schema_versions")
+    actual_hir = schema_versions.get("hir") if isinstance(schema_versions, dict) else None
+    if isinstance(actual_hir, bool) or not isinstance(actual_hir, int):
         raise BootstrapError(
-            f"emitter protocol_version mismatch: expected {emitter_spec['protocolVersion']}, "
-            f"got {caps.get('protocol_version')!r}"
+            f"faber targets --json missing integer schema_versions.hir: {schema_versions!r}"
         )
-    if not caps.get("supports_package"):
-        raise BootstrapError("emitter does not declare supports_package=true")
-    if not caps.get("supports_emit_library"):
-        raise BootstrapError("emitter does not declare supports_emit_library=true")
-    schema_versions = caps.get("schema_versions")
-    if not isinstance(schema_versions, dict) or not isinstance(schema_versions.get("hir"), int):
+    if actual_hir != expected_hir_schema:
         raise BootstrapError(
-            f"emitter capabilities missing integer schema_versions.hir: {schema_versions!r}"
+            f"Faber HIR schema mismatch: lock expects {expected_hir_schema}, faber reports {actual_hir}"
         )
-    plugin_hir = schema_versions["hir"]
-    if plugin_hir != emitter_spec["hirSchema"] or plugin_hir != expected_hir_schema:
+    bundled_emitters = target_report.get("in_process_emitters")
+    if not isinstance(bundled_emitters, list) or "swift" not in bundled_emitters:
         raise BootstrapError(
-            f"emitter HIR schema mismatch: lock expects {expected_hir_schema} "
-            f"(emitter pin {emitter_spec['hirSchema']}), plugin reports {plugin_hir}"
+            f"faber targets --json does not report bundled swift emitter support: {bundled_emitters!r}"
         )
 
-    # 3. Verify faber discovers strictly our pinned plugin binary and accepts it.
+    # JSON carries the host schema and bundled-emitter inventory. The human
+    # target row carries per-emitter availability, package support, and URI.
     tgt_proc = subprocess.run([faber_exe, "targets"], env=env, capture_output=True, text=True)
     if tgt_proc.returncode != 0:
         raise BootstrapError(
             f"faber targets failed ({tgt_proc.returncode}): {tgt_proc.stderr.strip()}"
         )
-    swift_line = None
-    for line in tgt_proc.stdout.splitlines():
-        if line.startswith("swift "):
-            swift_line = line
-            break
+    swift_line = next((line for line in tgt_proc.stdout.splitlines() if line.startswith("swift ")), None)
     if swift_line is None:
-        raise BootstrapError(
-            "isolated discovery failed: `faber targets` did not list target 'swift'"
-        )
-    avail_match = re.search(r"\bavailable=(\S+)", swift_line)
-    if not avail_match or avail_match.group(1) != "yes":
-        raise BootstrapError(f"Swift emitter plugin rejected by faber: {swift_line}")
-    plugin_match = re.search(r"\bplugin=(.+)$", swift_line)
-    if not plugin_match:
-        raise BootstrapError(f"failed to parse resolved plugin path from: {swift_line}")
-    resolved_plugin = plugin_match.group(1).strip()
-    if os.path.realpath(resolved_plugin) != os.path.realpath(str(pinned_emitter_bin)):
-        raise BootstrapError(
-            f"plugin discovery was not isolated: expected {pinned_emitter_bin.resolve()}, "
-            f"faber resolved {os.path.realpath(resolved_plugin)}"
-        )
+        raise BootstrapError("isolated discovery failed: `faber targets` did not list target 'swift'")
+    available = re.search(r"\bavailable=(\S+)", swift_line)
+    package = re.search(r"\bpackage=(\S+)", swift_line)
+    plugin = re.search(r"\bplugin=(\S+)", swift_line)
+    if not available or available.group(1) != "yes":
+        raise BootstrapError(f"bundled Swift emitter unavailable: {swift_line}")
+    if not package or package.group(1) != "yes":
+        raise BootstrapError(f"bundled Swift emitter does not support packages: {swift_line}")
+    if not plugin or plugin.group(1) != "in-process://faber-emit-swift":
+        raise BootstrapError(f"Swift emitter is not the bundled in-process emitter: {swift_line}")
 
     return {
         "faberVersionOutput": reported_faber_ver,
-        "protocolVersion": caps["protocol_version"],
-        "hirSchema": plugin_hir,
-        "inputTiers": caps.get("input_tiers", []),
-        "supportsPackage": bool(caps.get("supports_package")),
-        "supportsEmitLibrary": bool(caps.get("supports_emit_library")),
-        "resolvedPlugin": resolved_plugin,
+        "hirSchema": actual_hir,
+        "supportsPackage": True,
+        "resolvedPlugin": plugin.group(1),
     }
 
 
@@ -530,20 +505,16 @@ def verify_example_package(
 
 def print_text_report(report: Dict[str, Any]) -> None:
     print(f"target: {report['target']} ({report['os']} {report['arch']})")
-    print(f"schema: hir={report['schema']['hir']} protocol={report['schema']['protocolVersion']}")
+    print(f"schema: hir={report['schema']['hir']}")
     print(f"tools_dir: {report['toolsDir']}")
     print(f"isolated_home: {report['isolatedHome']}")
     print(f"isolated_bin: {report['isolatedBin']}")
     faber = report["faber"]
-    emitter = report["swiftEmitter"]
     print(
         f"faber: {faber['version']} ({faber['cache']}) "
         f"bin={faber['binaryPath']} sha256={faber['binarySha256'][:12]}"
     )
-    print(
-        f"swift_emitter: {emitter['version']} ({emitter['cache']}) "
-        f"bin={emitter['binaryPath']} sha256={emitter['binarySha256'][:12]}"
-    )
+    print(f"swift_emitter: bundled ({report['discovery']['resolvedPlugin']})")
     print(f"resolved_plugin: {report['discovery']['resolvedPlugin']}")
     if "exampleVerification" in report:
         ex = report["exampleVerification"]
@@ -566,7 +537,7 @@ def parse_args(argv: List[str]) -> Tuple[argparse.Namespace, List[str]]:
     default_tools = os.environ.get("FABER_TOOLS_DIR") or str(repo_root / ".faber-tools")
 
     parser = argparse.ArgumentParser(
-        description="Bootstrap and verify a pinned Faber and Swift emitter toolchain pair."
+        description="Bootstrap and verify a pinned Faber toolchain with its bundled Swift emitter."
     )
     parser.add_argument(
         "--lock",
@@ -596,7 +567,7 @@ def parse_args(argv: List[str]) -> Tuple[argparse.Namespace, List[str]]:
     parser.add_argument(
         "--verify-example",
         action="store_true",
-        help="Check examples/hello-apple and emit a fresh Swift library to verify the pair.",
+        help="Check examples/hello-apple and emit a fresh Swift library to verify the bundled emitter.",
     )
     parser.add_argument(
         "--emit-out",
@@ -650,29 +621,21 @@ def main(argv: List[str]) -> int:
         if not isinstance(target_spec, dict):
             raise BootstrapError(f"invalid target entry for '{host_target}'")
         faber_spec = target_spec.get("faber")
-        emitter_spec = target_spec.get("swiftEmitter")
-        if not isinstance(faber_spec, dict) or not isinstance(emitter_spec, dict):
-            raise BootstrapError(
-                f"lockfile targets.{host_target} must define 'faber' and 'swiftEmitter'"
-            )
+        if not isinstance(faber_spec, dict):
+            raise BootstrapError(f"lockfile targets.{host_target} must define 'faber'")
         validate_tool_spec(faber_spec, "faber", release_repo, host_target)
-        validate_tool_spec(emitter_spec, "swiftEmitter", release_repo, host_target)
 
         faber_info = ensure_tool(faber_spec, tools_dir, host_target, archive_dir, args.offline)
-        emitter_info = ensure_tool(emitter_spec, tools_dir, host_target, archive_dir, args.offline)
 
         iso_env, iso_home, iso_bin = prepare_isolated_env(
             tools_dir=tools_dir,
             target_triple=host_target,
             faber_bin=Path(faber_info["binaryPath"]),
-            emitter_bin=Path(emitter_info["binaryPath"]),
         )
-        discovery = verify_toolchain_pair(
+        discovery = verify_toolchain(
             env=iso_env,
             faber_spec=faber_spec,
-            emitter_spec=emitter_spec,
             expected_hir_schema=hir_schema,
-            pinned_emitter_bin=Path(emitter_info["binaryPath"]),
         )
 
         report: Dict[str, Any] = {
@@ -685,10 +648,8 @@ def main(argv: List[str]) -> int:
             "isolatedBin": str(iso_bin),
             "schema": {
                 "hir": discovery["hirSchema"],
-                "protocolVersion": discovery["protocolVersion"],
             },
             "faber": faber_info,
-            "swiftEmitter": emitter_info,
             "discovery": discovery,
         }
 
@@ -700,7 +661,6 @@ def main(argv: List[str]) -> int:
                 tools_dir=tools_dir,
                 target_triple=host_target,
                 faber_bin=Path(faber_info["binaryPath"]),
-                emitter_bin=Path(emitter_info["binaryPath"]),
                 extra_path=os.environ.get("PATH"),
             )
             proc = subprocess.run(exec_argv, env=exec_env)
